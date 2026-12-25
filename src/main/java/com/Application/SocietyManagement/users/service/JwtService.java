@@ -16,6 +16,8 @@ import java.util.Date;
 @Service
 public class JwtService {
 
+    public static final int MAX_TOKEN_LENGTH = 4096;
+
     @Value("${jwt.secret}")
     private String SECRET;
 
@@ -27,7 +29,7 @@ public class JwtService {
 
     @PostConstruct
     public void validateConfiguration() {
-        if (SECRET != null && !SECRET.isBlank() && SECRET.getBytes(StandardCharsets.UTF_8).length < 32) {
+        if (SECRET == null || SECRET.isBlank() || SECRET.getBytes(StandardCharsets.UTF_8).length < 32) {
             throw new IllegalStateException("JWT secret must be at least 32 bytes (256 bits) long for HMAC-SHA algorithms.");
         }
         this.signingKey = Keys.hmacShaKeyFor(SECRET.getBytes(StandardCharsets.UTF_8));
@@ -76,7 +78,7 @@ public class JwtService {
         }
     }
     public Claims parseAndValidateClaims(String token) {
-        if (token == null || token.isBlank()) {
+        if (!hasValidCompactJwsShape(token)) {
             return null;
         }
         try {
@@ -92,7 +94,35 @@ public class JwtService {
     }
 
     private Claims getClaims(String token) {
+        if (!hasValidCompactJwsShape(token)) {
+            throw new IllegalArgumentException("Invalid or oversized JWT token");
+        }
         JwtParser parser = this.jwtParser != null ? this.jwtParser : Jwts.parser().verifyWith(getSigningKey()).build();
         return parser.parseSignedClaims(token).getPayload();
+    }
+
+    private boolean hasValidCompactJwsShape(String token) {
+        if (token == null || token.isBlank() || token.length() > MAX_TOKEN_LENGTH) {
+            return false;
+        }
+        int dots = 0;
+        int segmentStart = 0;
+        for (int i = 0; i < token.length(); i++) {
+            char c = token.charAt(i);
+            if (Character.isWhitespace(c)) {
+                return false;
+            }
+            if (c == '.') {
+                if (i == segmentStart) {
+                    return false;
+                }
+                dots++;
+                if (dots > 2) {
+                    return false;
+                }
+                segmentStart = i + 1;
+            }
+        }
+        return dots == 2 && segmentStart < token.length();
     }
 }
