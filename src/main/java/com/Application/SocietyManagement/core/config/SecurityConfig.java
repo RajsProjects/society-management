@@ -86,8 +86,9 @@ public class SecurityConfig {
     }
 
     @Bean
-    public JwtAuthenticationFilter jwtAuthenticationFilter() {
-        return new JwtAuthenticationFilter(jwtService, customUserDetailsService);
+    public JwtAuthenticationFilter jwtAuthenticationFilter(
+            @org.springframework.beans.factory.annotation.Autowired(required = false) com.fasterxml.jackson.databind.ObjectMapper objectMapper) {
+        return new JwtAuthenticationFilter(jwtService, customUserDetailsService, objectMapper);
     }
 
     @Bean
@@ -164,7 +165,7 @@ public class SecurityConfig {
 
     @Bean
     @SuppressWarnings({"java:S4502", "squid:S4502"})
-    public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
+    public SecurityFilterChain filterChain(HttpSecurity http, JwtAuthenticationFilter jwtAuthenticationFilter) throws Exception {
         http
                 // Disabling CSRF is safe: this is a stateless REST API using Bearer JWT authentication.
                 // Browsers do not attach Authorization headers automatically on cross-site requests,
@@ -207,7 +208,7 @@ public class SecurityConfig {
                 .addFilterBefore(rateLimitingFilter,
                         UsernamePasswordAuthenticationFilter.class)
                 .addFilterBefore(
-                        jwtAuthenticationFilter(),
+                        jwtAuthenticationFilter,
                         UsernamePasswordAuthenticationFilter.class
                 )
                 .addFilterAfter(subscriptionEnforcementFilter, JwtAuthenticationFilter.class);

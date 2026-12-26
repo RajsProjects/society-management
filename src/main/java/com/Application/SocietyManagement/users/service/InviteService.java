@@ -43,7 +43,8 @@ public class InviteService {
         return invite(request, currentUser.getId(), currentUser.getRole());
     }
 
-    public Map<String, String> invite(InviteRequest request, String invitedById, com.Application.SocietyManagement.users.enums.Roles callerRole) {
+    public Map<String, String> invite(InviteRequest request, String invitedById,
+            com.Application.SocietyManagement.users.enums.Roles callerRole) {
         String societyId = TenantContext.getSocietyId();
         if (societyId == null || societyId.isBlank()) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "No society context");
@@ -59,21 +60,18 @@ public class InviteService {
                     || request.getRole() == com.Application.SocietyManagement.users.enums.Roles.SUPER_ADMIN) {
                 throw new ResponseStatusException(
                         HttpStatus.FORBIDDEN,
-                        "Society administrators cannot invite admin or super admin accounts"
-                );
+                        "Society administrators cannot invite admin or super admin accounts");
             }
         } else if (callerRole == com.Application.SocietyManagement.users.enums.Roles.SUPER_ADMIN) {
             if (request.getRole() == com.Application.SocietyManagement.users.enums.Roles.SUPER_ADMIN) {
                 throw new ResponseStatusException(
                         HttpStatus.FORBIDDEN,
-                        "Super administrators cannot invite additional super administrators"
-                );
+                        "Super administrators cannot invite additional super administrators");
             }
         } else if (callerRole != null) {
             throw new ResponseStatusException(
                     HttpStatus.FORBIDDEN,
-                    "Only administrators can send invitations"
-            );
+                    "Only administrators can send invitations");
         }
 
         // check email not already registered
@@ -115,8 +113,7 @@ public class InviteService {
 
         return Map.of(
                 "message", "Invite sent to " + request.getEmail(),
-                "expiresIn", "48 hours"
-        );
+                "expiresIn", "48 hours");
     }
 
     public Map<String, String> invite(InviteRequest request, String invitedBy) {
@@ -124,8 +121,8 @@ public class InviteService {
     }
 
     public AuthResponse acceptInvite(AcceptInviteRequest request) {
-        InviteToken invite = inviteTokenRepository
-                .findByToken(request.getToken())
+        InviteToken invite = TenantContext.supplyAsSystem(
+                () -> inviteTokenRepository.findByToken(request.getToken()))
                 .orElseThrow(() -> new ResponseStatusException(
                         HttpStatus.NOT_FOUND, "Invalid invite token"));
 
@@ -139,35 +136,44 @@ public class InviteService {
                     HttpStatus.GONE, "Invite token has expired");
         }
 
-        if (userRepository.findByEmail(invite.getEmail()).isPresent()) {
+        if (TenantContext.supplyAsSystem(() -> userRepository.findByEmail(invite.getEmail())).isPresent()) {
             throw new ResponseStatusException(
                     HttpStatus.CONFLICT, "Email is already registered");
         }
 
-        // create the user
-        User user = User.builder()
-                .email(invite.getEmail())
-                .phone(request.getPhone())
-                .passwordHash(passwordEncoder.encode(request.getPassword()))
-                .firstName(request.getFirstName())
-                .lastName(request.getLastName())
-                .role(invite.getRole())
-                .status(Status.ACTIVE)
-                .societyId(invite.getSocietyId())
-                .flatId(invite.getFlatId())
-                .build();
-
-        User saved = userRepository.save(user);
-
-        // Auto-join society group
-        if (societyGroupService != null && invite.getSocietyId() != null) {
-            societyGroupService.autoJoinResident(invite.getSocietyId(), saved.getId());
+        if (invite.getSocietyId() == null || invite.getSocietyId().isBlank()) {
+            throw new ResponseStatusException(
+                    HttpStatus.CONFLICT, "Invite token is missing society binding");
         }
 
-        // mark invite as used
-        invite.setUsed(true);
-        inviteTokenRepository.save(invite);
+        // Switch to the authoritative tenant from the verified invite token before
+        // writing.
+        final User[] savedRef = new User[1];
+        TenantContext.runAsTenant(invite.getSocietyId(), () -> {
+            User user = User.builder()
+                    .email(invite.getEmail())
+                    .phone(request.getPhone())
+                    .passwordHash(passwordEncoder.encode(request.getPassword()))
+                    .firstName(request.getFirstName())
+                    .lastName(request.getLastName())
+                    .role(invite.getRole())
+                    .status(Status.ACTIVE)
+                    .societyId(invite.getSocietyId())
+                    .flatId(invite.getFlatId())
+                    .build();
 
+            User saved = userRepository.save(user);
+            savedRef[0] = saved;
+
+            if (societyGroupService != null) {
+                societyGroupService.autoJoinResident(invite.getSocietyId(), saved.getId());
+            }
+
+            invite.setUsed(true);
+            inviteTokenRepository.save(invite);
+        });
+
+        User saved = savedRef[0];
         log.info("Invite accepted by {}", invite.getEmail());
 
         String token = jwtService.generateToken(saved);
@@ -181,7 +187,9 @@ public class InviteService {
     // cleanup expired tokens every hour
     @Scheduled(cron = "0 0 * * * *")
     public void cleanupExpiredTokens() {
-        inviteTokenRepository.deleteByExpiresAtBefore(Instant.now());
-        log.info("Cleaned up expired invite tokens");
+        TenantContext.runAsSystem(() -> {
+            inviteTokenRepository.deleteByExpiresAtBefore(Instant.now());
+            log.info("Cleaned up expired invite tokens");
+        });
     }
 }

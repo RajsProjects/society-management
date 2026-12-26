@@ -4,12 +4,16 @@ import com.Application.SocietyManagement.users.entity.User;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.JwtParser;
 import io.jsonwebtoken.Jwts;
+import io.jsonwebtoken.UnsupportedJwtException;
+import io.jsonwebtoken.io.CompressionAlgorithm;
 import io.jsonwebtoken.security.Keys;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import jakarta.annotation.PostConstruct;
 import javax.crypto.SecretKey;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Date;
 
@@ -17,6 +21,27 @@ import java.util.Date;
 public class JwtService {
 
     public static final int MAX_TOKEN_LENGTH = 4096;
+
+    // JJWT 0.12.6 IdLocator requires a non-empty zip registry; this sentinel
+    // disables DEF/GZIP
+    // and any other zip header even on validly signed JWS tokens without custom
+    // parsing code.
+    private static final CompressionAlgorithm COMPRESSION_DISABLED_SENTINEL = new CompressionAlgorithm() {
+        @Override
+        public String getId() {
+            return "__compression_disabled__";
+        }
+
+        @Override
+        public OutputStream compress(OutputStream out) {
+            throw new UnsupportedJwtException("JWT compression is disabled");
+        }
+
+        @Override
+        public InputStream decompress(InputStream in) {
+            throw new UnsupportedJwtException("JWT compression is disabled");
+        }
+    };
 
     @Value("${jwt.secret}")
     private String SECRET;
@@ -30,14 +55,30 @@ public class JwtService {
     @PostConstruct
     public void validateConfiguration() {
         if (SECRET == null || SECRET.isBlank() || SECRET.getBytes(StandardCharsets.UTF_8).length < 32) {
-            throw new IllegalStateException("JWT secret must be at least 32 bytes (256 bits) long for HMAC-SHA algorithms.");
+            throw new IllegalStateException(
+                    "JWT secret must be at least 32 bytes (256 bits) long for HMAC-SHA algorithms.");
         }
         this.signingKey = Keys.hmacShaKeyFor(SECRET.getBytes(StandardCharsets.UTF_8));
-        this.jwtParser = Jwts.parser().verifyWith(this.signingKey).build();
+        this.jwtParser = buildParser(this.signingKey);
     }
 
     private SecretKey getSigningKey() {
         return this.signingKey != null ? this.signingKey : Keys.hmacShaKeyFor(SECRET.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private JwtParser getParser() {
+        return this.jwtParser != null ? this.jwtParser : buildParser(getSigningKey());
+    }
+
+    private JwtParser buildParser(SecretKey key) {
+        return Jwts.parser()
+                .verifyWith(key)
+                .zip()
+                .add(COMPRESSION_DISABLED_SENTINEL)
+                .remove(Jwts.ZIP.DEF)
+                .remove(Jwts.ZIP.GZIP)
+                .and()
+                .build();
     }
 
     public String generateToken(User user) {
@@ -77,13 +118,17 @@ public class JwtService {
             return true; // expired or invalid token
         }
     }
+
     public Claims parseAndValidateClaims(String token) {
         if (!hasValidCompactJwsShape(token)) {
             return null;
         }
         try {
-            JwtParser parser = this.jwtParser != null ? this.jwtParser : Jwts.parser().verifyWith(getSigningKey()).build();
-            return parser.parseSignedClaims(token).getPayload();
+            Claims claims = getParser().parseSignedClaims(token).getPayload();
+            if (claims.getExpiration() == null) {
+                return null;
+            }
+            return claims;
         } catch (Exception e) {
             return null;
         }
@@ -97,8 +142,7 @@ public class JwtService {
         if (!hasValidCompactJwsShape(token)) {
             throw new IllegalArgumentException("Invalid or oversized JWT token");
         }
-        JwtParser parser = this.jwtParser != null ? this.jwtParser : Jwts.parser().verifyWith(getSigningKey()).build();
-        return parser.parseSignedClaims(token).getPayload();
+        return getParser().parseSignedClaims(token).getPayload();
     }
 
     private boolean hasValidCompactJwsShape(String token) {

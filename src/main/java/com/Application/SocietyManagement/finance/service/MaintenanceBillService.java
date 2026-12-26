@@ -260,6 +260,7 @@ public class MaintenanceBillService {
                         log.info("Another cluster node is currently executing markOverdueBills. Skipping on this node.");
                         return;
                 }
+                TenantContext.runAsSystem(() -> {
                 if (mongoTemplate != null) {
                         org.springframework.data.mongodb.core.query.Query query = org.springframework.data.mongodb.core.query.Query
                                         .query(
@@ -284,6 +285,7 @@ public class MaintenanceBillService {
                         billRepository.saveAll(overdue);
                         log.info("Marked {} bills as OVERDUE", overdue.size());
                 }
+                });
         }
 
         private String requireSocietyId() {

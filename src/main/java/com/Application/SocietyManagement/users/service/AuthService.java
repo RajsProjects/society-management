@@ -28,7 +28,7 @@ public class AuthService {
     private final com.Application.SocietyManagement.communication.service.SocietyGroupService societyGroupService;
 
     public AuthResponse signup(SignupRequest request) {
-        if (userRepository.findByEmail(request.getEmail()).isPresent()) {
+        if (TenantContext.supplyAsSystem(() -> userRepository.findByEmail(request.getEmail())).isPresent()) {
             throw new ResponseStatusException(
                     HttpStatus.CONFLICT, "Email already registered");
         }
@@ -63,11 +63,16 @@ public class AuthService {
                 .status(Status.PENDING)
                 .build();
 
-        User savedUser = userRepository.save(user);
-
-        // Automatically join the resident to their society's official group
-        if (societyGroupService != null && resolvedSocietyId != null) {
-            societyGroupService.autoJoinResident(resolvedSocietyId, savedUser.getId());
+        final String finalSocietyId = resolvedSocietyId;
+        if (finalSocietyId != null) {
+            TenantContext.runAsTenant(finalSocietyId, () -> {
+                User savedUser = userRepository.save(user);
+                if (societyGroupService != null) {
+                    societyGroupService.autoJoinResident(finalSocietyId, savedUser.getId());
+                }
+            });
+        } else {
+            TenantContext.runAsSystem(() -> userRepository.save(user));
         }
 
         return AuthResponse.builder()
@@ -76,7 +81,7 @@ public class AuthService {
     }
 
     public AuthResponse login(LoginRequest request) {
-        User user = userRepository.findByEmail(request.getEmail())
+        User user = TenantContext.supplyAsSystem(() -> userRepository.findByEmail(request.getEmail()))
                 .orElseThrow(() -> new ResponseStatusException(
                         HttpStatus.UNAUTHORIZED, "Invalid email or password"));
 
