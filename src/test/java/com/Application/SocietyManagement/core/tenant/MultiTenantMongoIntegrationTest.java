@@ -54,10 +54,18 @@ class MultiTenantMongoIntegrationTest {
     @BeforeAll
     static void initMongo() {
         dbName = "society_mt_itest_" + UUID.randomUUID().toString().replace("-", "");
+        MongoClient client = null;
         try {
-            mongoClient = MongoClients.create("mongodb://localhost:27017/?connectTimeoutMS=2000&serverSelectionTimeoutMS=2000");
-            mongoClient.getDatabase(dbName).runCommand(new Document("ping", 1));
+            client = MongoClients.create("mongodb://localhost:27017/?connectTimeoutMS=2000&serverSelectionTimeoutMS=2000");
+            client.getDatabase(dbName).runCommand(new Document("ping", 1));
+            mongoClient = client;
         } catch (Exception e) {
+            if (client != null) {
+                try {
+                    client.close();
+                } catch (Exception ignored) {
+                }
+            }
             Assumptions.abort("Local MongoDB not reachable for integration test: " + e.getMessage());
             return;
         }
