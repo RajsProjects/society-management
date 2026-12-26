@@ -66,13 +66,11 @@ jobs:
 
       # Narrowly scoped exception for unpatched CVE-2026-142242 is defined in .trivyignore.yaml
       # (pinned to jjwt-impl@0.12.6 in pom.xml with an expiration date).
-      # Pass TRIVY_IGNOREFILE directly via env instead of the trivyignores input because
-      # trivy-action v0.28.0 concatenates trivyignores into extensionless ./trivyignores,
-      # which can break structured YAML ignore parsing.
+      # Pass TRIVY_IGNOREFILE directly via env so structured YAML ignore parsing is explicit.
       # limit-severities-for-sarif: true prevents entrypoint.sh from unsetting TRIVY_SEVERITY
       # when format=sarif, keeping both SARIF output and exit-code=1 scoped to CRITICAL/HIGH.
       - name: Run Trivy Vulnerability Scanner (FS & Config)
-        uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2 # v0.28.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         env:
           TRIVY_IGNOREFILE: .trivyignore.yaml
         with:
