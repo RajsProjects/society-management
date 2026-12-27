@@ -69,16 +69,18 @@ public class EmailService {
             return;
         }
 
-        LocalDate threeDaysFromNow = LocalDate.now().plusDays(3);
+        com.Application.SocietyManagement.core.tenant.TenantContext.runAsSystem(() -> {
+            LocalDate threeDaysFromNow = LocalDate.now().plusDays(3);
 
-        List<MaintenanceBill> dueSoonBills = billRepository
-                .findByStatusAndDueDate(BillStatus.PENDING, threeDaysFromNow);
+            List<MaintenanceBill> dueSoonBills = billRepository
+                    .findByStatusAndDueDate(BillStatus.PENDING, threeDaysFromNow);
 
-        dueSoonBills.forEach(bill ->
-                userRepository.findById(bill.getUserId()).ifPresent(user ->
-                        sendReminderEmail(bill, user)));
+            dueSoonBills.forEach(bill ->
+                    userRepository.findById(bill.getUserId()).ifPresent(user ->
+                            sendReminderEmail(bill, user)));
 
-        log.info("Sent {} bill reminder emails", dueSoonBills.size());
+            log.info("Sent {} bill reminder emails", dueSoonBills.size());
+        });
     }
 
     @Scheduled(cron = "0 0 9 * * *", zone = "UTC")
@@ -88,14 +90,16 @@ public class EmailService {
             return;
         }
 
-        List<MaintenanceBill> overdueBills = billRepository
-                .findByStatusAndDueDateBefore(BillStatus.OVERDUE, LocalDate.now());
+        com.Application.SocietyManagement.core.tenant.TenantContext.runAsSystem(() -> {
+            List<MaintenanceBill> overdueBills = billRepository
+                    .findByStatusAndDueDateBefore(BillStatus.OVERDUE, LocalDate.now());
 
-        overdueBills.forEach(bill ->
-                userRepository.findById(bill.getUserId()).ifPresent(user ->
-                        sendOverdueEmail(bill, user)));
+            overdueBills.forEach(bill ->
+                    userRepository.findById(bill.getUserId()).ifPresent(user ->
+                            sendOverdueEmail(bill, user)));
 
-        log.info("Sent {} overdue notification emails", overdueBills.size());
+            log.info("Sent {} overdue notification emails", overdueBills.size());
+        });
     }
 
     // ── Test Email ──

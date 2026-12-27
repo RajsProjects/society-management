@@ -1,0 +1,14 @@
+# Narrowly scoped exception for CVE-2026-142242 (GHSA-j78m-9g88-c867).
+# All other CRITICAL/HIGH findings — including unfixed advisories — fail CI.
+vulnerabilities:
+  - id: CVE-2026-142242
+    purls:
+      - "pkg:maven/io.jsonwebtoken/jjwt-impl@0.12.6"
+    paths:
+      - "pom.xml"
+    expired_at: 2027-03-31
+    statement: >-
+      Unbounded JWE payload decompression in DefaultJwtParser (<= 0.13.0, first_patched_version: null).
+      Not exploitable in this application: JwtService verifies HMAC JWS tokens only (no decryptWith/JWE
+      key), rejects non-3-segment tokens before parsing, and disables all zip headers via a sentinel
+      CompressionAlgorithm. Re-evaluate before expiration or as soon as an upstream patch ships.

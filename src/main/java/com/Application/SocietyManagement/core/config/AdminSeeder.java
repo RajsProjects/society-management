@@ -39,7 +39,7 @@ public class AdminSeeder {
 
     @Bean
     public ApplicationRunner seedAdmin() {
-        return args -> {
+        return args -> com.Application.SocietyManagement.core.tenant.TenantContext.runAsSystem(() -> {
             String cleanEmail = adminEmail != null ? adminEmail.replaceAll("^\"|\"$", "").trim() : "";
             String cleanPassword = adminPassword != null ? adminPassword.replaceAll("^\"|\"$", "").trim() : "";
 
@@ -129,6 +129,6 @@ public class AdminSeeder {
                             }
                         });
             }
-        };
+        });
     }
 }

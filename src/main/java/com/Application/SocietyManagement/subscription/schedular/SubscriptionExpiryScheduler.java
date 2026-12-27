@@ -22,22 +22,24 @@ public class SubscriptionExpiryScheduler {
 
     @Scheduled(cron = "0 0 2 * * *") // daily at 2 AM
     public void checkExpiries() {
-        Instant now = Instant.now();
+        com.Application.SocietyManagement.core.tenant.TenantContext.runAsSystem(() -> {
+            Instant now = Instant.now();
 
-        List<Society> expiredTrials = societyRepository
-                .findBySubscriptionStatusAndTrialEndsAtBefore(SubscriptionStatus.TRIAL, now);
-        for (Society society : expiredTrials) {
-            society.setSubscriptionStatus(SubscriptionStatus.EXPIRED);
-            societyRepository.save(society);
-            log.info("Trial expired for society {}", society.getId());
-        }
+            List<Society> expiredTrials = societyRepository
+                    .findBySubscriptionStatusAndTrialEndsAtBefore(SubscriptionStatus.TRIAL, now);
+            for (Society society : expiredTrials) {
+                society.setSubscriptionStatus(SubscriptionStatus.EXPIRED);
+                societyRepository.save(society);
+                log.info("Trial expired for society {}", society.getId());
+            }
 
-        List<Society> lapsedSubscriptions = societyRepository
-                .findBySubscriptionStatusAndSubscriptionEndsAtBefore(SubscriptionStatus.ACTIVE, now);
-        for (Society society : lapsedSubscriptions) {
-            society.setSubscriptionStatus(SubscriptionStatus.PAST_DUE);
-            societyRepository.save(society);
-            log.info("Subscription lapsed (PAST_DUE) for society {}", society.getId());
-        }
+            List<Society> lapsedSubscriptions = societyRepository
+                    .findBySubscriptionStatusAndSubscriptionEndsAtBefore(SubscriptionStatus.ACTIVE, now);
+            for (Society society : lapsedSubscriptions) {
+                society.setSubscriptionStatus(SubscriptionStatus.PAST_DUE);
+                societyRepository.save(society);
+                log.info("Subscription lapsed (PAST_DUE) for society {}", society.getId());
+            }
+        });
     }
 }

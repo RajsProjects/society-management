@@ -64,7 +64,7 @@ public class SocietyService {
                     "Society with this registration number already exists");
         }
 
-        if (userRepository.findByEmail(request.getEmail()).isPresent()) {
+        if (TenantContext.supplyAsSystem(() -> userRepository.findByEmail(request.getEmail())).isPresent()) {
             throw new ResponseStatusException(
                     HttpStatus.CONFLICT,
                     "Email already registered");
@@ -127,17 +127,19 @@ public class SocietyService {
                 .status(Status.PENDING) // active after society verified
                 .build();
 
-        User savedAdmin = userRepository.save(superAdmin);
+        TenantContext.runAsTenant(saved.getId(), () -> {
+            User savedAdmin = userRepository.save(superAdmin);
 
-        // link superAdmin to society
-        saved.setSuperAdminId(savedAdmin.getId());
-        societyRepository.save(saved);
+            // link superAdmin to society
+            saved.setSuperAdminId(savedAdmin.getId());
+            societyRepository.save(saved);
 
-        // Automatically create the 1 official group for the society and auto-join the admin
-        if (societyGroupService != null) {
-            societyGroupService.createOrGetGroupForSociety(saved);
-            societyGroupService.autoJoinResident(saved.getId(), savedAdmin.getId());
-        }
+            // Automatically create the 1 official group for the society and auto-join the admin
+            if (societyGroupService != null) {
+                societyGroupService.createOrGetGroupForSociety(saved);
+                societyGroupService.autoJoinResident(saved.getId(), savedAdmin.getId());
+            }
+        });
 
         log.info("Society registered: {} by {}",
                 saved.getName(), request.getEmail());

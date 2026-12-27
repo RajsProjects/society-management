@@ -27,7 +27,8 @@ public class CustomUserDetailsService implements UserDetailsService {
             return cached.userDetails();
         }
 
-        UserDetails userDetails = userRepository.findByEmail(email)
+        UserDetails userDetails = com.Application.SocietyManagement.core.tenant.TenantContext.supplyAsSystem(
+                () -> userRepository.findByEmail(email))
                 .orElseThrow(() -> new UsernameNotFoundException("User not found: " + email));
 
         cache.put(email, new CachedUser(userDetails, now + CACHE_TTL_MS));

@@ -39,6 +39,7 @@ public class WebhookService {
         String event = body.getString("event");
         log.info("Razorpay webhook received: {}", event);
 
+        // System scope is entered only after Razorpay HMAC webhook signature verification succeeds.
         switch (event) {
             case "payment.captured" -> handlePaymentCaptured(body);
             case "payment.failed" -> handlePaymentFailed(body);
@@ -53,15 +54,19 @@ public class WebhookService {
         String orderId = payment.getString("order_id");
         String paymentId = payment.getString("id");
 
-        Subscription subscription = subscriptionRepository.findByRazorpayOrderId(orderId).orElse(null);
+        Subscription subscription = com.Application.SocietyManagement.core.tenant.TenantContext.supplyAsSystem(
+                () -> subscriptionRepository.findByRazorpayOrderId(orderId).orElse(null));
         if (subscription == null) {
             log.warn("payment.captured webhook for unknown order_id={}", orderId);
             return;
         }
 
+        // Switch to the authoritative societyId from the verified subscription record.
         // Idempotent: activateSubscription no-ops if already SUCCESS, so it's safe
         // whether this webhook or the client's /verify-payment call lands first.
-        subscriptionService.activateSubscription(subscription, paymentId, "verified-via-webhook");
+        com.Application.SocietyManagement.core.tenant.TenantContext.runAsTenant(
+                subscription.getSocietyId(),
+                () -> subscriptionService.activateSubscription(subscription, paymentId, "verified-via-webhook"));
     }
 
     private void handlePaymentFailed(JSONObject body) {
@@ -69,7 +74,8 @@ public class WebhookService {
         String orderId = payment.getString("order_id");
         String reason = payment.optString("error_description", "Payment failed");
 
-        Subscription subscription = subscriptionRepository.findByRazorpayOrderId(orderId).orElse(null);
+        Subscription subscription = com.Application.SocietyManagement.core.tenant.TenantContext.supplyAsSystem(
+                () -> subscriptionRepository.findByRazorpayOrderId(orderId).orElse(null));
         if (subscription == null) {
             log.warn("payment.failed webhook for unknown order_id={}", orderId);
             return;
@@ -78,8 +84,11 @@ public class WebhookService {
             return; // already succeeded via another path — don't overwrite
         }
 
-        subscription.setPaymentStatus(PaymentStatus.FAILED);
-        subscription.setFailureReason(reason);
-        subscriptionRepository.save(subscription);
+        com.Application.SocietyManagement.core.tenant.TenantContext.runAsTenant(
+                subscription.getSocietyId(), () -> {
+                    subscription.setPaymentStatus(PaymentStatus.FAILED);
+                    subscription.setFailureReason(reason);
+                    subscriptionRepository.save(subscription);
+                });
     }
 }
