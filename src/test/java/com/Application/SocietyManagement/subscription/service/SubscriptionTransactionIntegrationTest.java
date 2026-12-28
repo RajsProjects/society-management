@@ -89,11 +89,15 @@ class SubscriptionTransactionIntegrationTest {
                 .isNotNull();
 
         dbFactory = new SimpleMongoClientDatabaseFactory(mongoClient, dbName);
+        org.springframework.data.mongodb.core.convert.MongoCustomConversions conversions =
+                new org.springframework.data.mongodb.core.convert.MongoCustomConversions(List.of());
         MongoMappingContext mappingContext = new MongoMappingContext();
+        mappingContext.setSimpleTypeHolder(conversions.getSimpleTypeHolder());
         mappingContext.setInitialEntitySet(java.util.Set.of(Subscription.class, Society.class));
         mappingContext.afterPropertiesSet();
 
         MappingMongoConverter converter = new MappingMongoConverter(new DefaultDbRefResolver(dbFactory), mappingContext);
+        converter.setCustomConversions(conversions);
         converter.afterPropertiesSet();
 
         mongoTemplate = new MultiTenantMongoTemplate(dbFactory, converter);
