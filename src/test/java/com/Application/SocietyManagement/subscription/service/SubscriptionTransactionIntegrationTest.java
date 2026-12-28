@@ -184,9 +184,19 @@ class SubscriptionTransactionIntegrationTest {
         Society soc = seedSociety("soc-rb", SubscriptionPlan.TRIAL, SubscriptionStatus.TRIAL);
         Subscription sub = seedSubscription(soc.getId(), "order_rb_1", SubscriptionPlan.SCALE, PaymentStatus.PENDING);
 
-        SocietyRepository failingSocietyRepo = spy(societyRepository);
-        doThrow(new RuntimeException("simulated crash saving society"))
-                .when(failingSocietyRepo).save(any(Society.class));
+        SocietyRepository failingSocietyRepo = (SocietyRepository) java.lang.reflect.Proxy.newProxyInstance(
+                SocietyRepository.class.getClassLoader(),
+                new Class<?>[]{SocietyRepository.class},
+                (proxy, method, args) -> {
+                    if ("save".equals(method.getName())) {
+                        throw new RuntimeException("simulated crash saving society");
+                    }
+                    try {
+                        return method.invoke(societyRepository, args);
+                    } catch (java.lang.reflect.InvocationTargetException ite) {
+                        throw ite.getCause();
+                    }
+                });
 
         SubscriptionService failingService = new SubscriptionService(
                 subscriptionRepository, failingSocietyRepo, mock(RazorpayClient.class), singlePlanConfig());
