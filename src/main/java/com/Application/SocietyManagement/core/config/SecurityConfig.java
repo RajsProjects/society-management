@@ -6,7 +6,9 @@ import com.Application.SocietyManagement.core.security.RateLimitingFilter;
 import com.Application.SocietyManagement.core.security.SubscriptionEnforcementFilter;
 import com.Application.SocietyManagement.users.service.CustomUserDetailsService;
 import com.Application.SocietyManagement.users.service.JwtService;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.security.access.expression.method.DefaultMethodSecurityExpressionHandler;
@@ -22,7 +24,9 @@ import org.springframework.security.config.annotation.web.configurers.AbstractHt
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.web.access.intercept.AuthorizationFilter;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
+import org.springframework.security.web.authentication.logout.LogoutFilter;
 import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
@@ -60,12 +64,13 @@ public class SecurityConfig {
         this(customUserDetailsService, jwtService, rateLimitingFilter, subscriptionEnforcementFilter, tenantContextCleanupFilter, null);
     }
 
+    @Autowired
     public SecurityConfig(CustomUserDetailsService customUserDetailsService,
                           JwtService jwtService,
                           RateLimitingFilter rateLimitingFilter,
                           SubscriptionEnforcementFilter subscriptionEnforcementFilter,
                           com.Application.SocietyManagement.core.tenant.TenantContextCleanupFilter tenantContextCleanupFilter,
-                          @org.springframework.beans.factory.annotation.Autowired(required = false) com.Application.SocietyManagement.core.idempotency.IdempotencyFilter idempotencyFilter) {
+                          com.Application.SocietyManagement.core.idempotency.IdempotencyFilter idempotencyFilter) {
         this.customUserDetailsService = customUserDetailsService;
         this.jwtService = jwtService;
         this.rateLimitingFilter = rateLimitingFilter;
@@ -89,6 +94,46 @@ public class SecurityConfig {
     public JwtAuthenticationFilter jwtAuthenticationFilter(
             @org.springframework.beans.factory.annotation.Autowired(required = false) com.fasterxml.jackson.databind.ObjectMapper objectMapper) {
         return new JwtAuthenticationFilter(jwtService, customUserDetailsService, objectMapper);
+    }
+
+    /**
+     * Disable Spring Boot servlet-container auto-registration for filters that are
+     * explicitly placed inside SecurityFilterChain, preventing duplicate registration.
+     */
+    @Bean
+    public FilterRegistrationBean<RateLimitingFilter> rateLimitingFilterRegistration(
+            RateLimitingFilter rateLimitingFilter) {
+        FilterRegistrationBean<RateLimitingFilter> registration =
+                new FilterRegistrationBean<>(rateLimitingFilter);
+        registration.setEnabled(false);
+        return registration;
+    }
+
+    @Bean
+    public FilterRegistrationBean<JwtAuthenticationFilter> jwtAuthenticationFilterRegistration(
+            JwtAuthenticationFilter jwtAuthenticationFilter) {
+        FilterRegistrationBean<JwtAuthenticationFilter> registration =
+                new FilterRegistrationBean<>(jwtAuthenticationFilter);
+        registration.setEnabled(false);
+        return registration;
+    }
+
+    @Bean
+    public FilterRegistrationBean<SubscriptionEnforcementFilter> subscriptionEnforcementFilterRegistration(
+            SubscriptionEnforcementFilter subscriptionEnforcementFilter) {
+        FilterRegistrationBean<SubscriptionEnforcementFilter> registration =
+                new FilterRegistrationBean<>(subscriptionEnforcementFilter);
+        registration.setEnabled(false);
+        return registration;
+    }
+
+    @Bean
+    public FilterRegistrationBean<com.Application.SocietyManagement.core.idempotency.IdempotencyFilter> idempotencyFilterRegistration(
+            com.Application.SocietyManagement.core.idempotency.IdempotencyFilter idempotencyFilter) {
+        FilterRegistrationBean<com.Application.SocietyManagement.core.idempotency.IdempotencyFilter> registration =
+                new FilterRegistrationBean<>(idempotencyFilter);
+        registration.setEnabled(false);
+        return registration;
     }
 
     @Bean
@@ -197,24 +242,19 @@ public class SecurityConfig {
                                 "/v3/api-docs/**",
                                 "/api-docs/**",
                                 "/actuator/health",
-                                "/actuator/health/**",
-                                "/actuator/prometheus"
+                                "/actuator/health/**"
                         ).permitAll()
+                        .requestMatchers("/actuator/prometheus").hasRole("PLATFORM_ADMIN")
                         .anyRequest().authenticated()
                 )
                 .userDetailsService(customUserDetailsService)
                 .cors(cors -> cors.configurationSource(corsConfigurationSource()))
-                .addFilterBefore(tenantContextCleanupFilter, RateLimitingFilter.class)
-                .addFilterBefore(rateLimitingFilter,
-                        UsernamePasswordAuthenticationFilter.class)
-                .addFilterBefore(
-                        jwtAuthenticationFilter,
-                        UsernamePasswordAuthenticationFilter.class
-                )
-                .addFilterAfter(subscriptionEnforcementFilter, JwtAuthenticationFilter.class);
+                .addFilterAfter(rateLimitingFilter, LogoutFilter.class)
+                .addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class)
+                .addFilterAfter(subscriptionEnforcementFilter, UsernamePasswordAuthenticationFilter.class);
 
         if (idempotencyFilter != null) {
-            http.addFilterAfter(idempotencyFilter, SubscriptionEnforcementFilter.class);
+            http.addFilterAfter(idempotencyFilter, AuthorizationFilter.class);
         }
 
         return http.build();

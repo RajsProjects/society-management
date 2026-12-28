@@ -22,10 +22,13 @@ public class IdempotencyRecord implements Serializable {
 
     private String key;
     private String requestHash;
+    private String ownerToken;
+    private String completedByToken;
     private IdempotencyStatus status;
     private int statusCode;
     private String contentType;
     private byte[] responseBody;
+    private boolean responseBodyOmitted;
     private long createdAt;
     private long expiresAt;
 }

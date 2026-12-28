@@ -12,16 +12,40 @@ services:
         sync: false
       - key: JWT_SECRET
         sync: false
+      - key: SECURITY_PEPPER
+        sync: false
+      - key: PLATFORM_ADMIN_EMAIL
+        sync: false
+      - key: PLATFORM_ADMIN_PASSWORD
+        sync: false
+      - key: RAZORPAY_KEY_ID
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      - key: RAZORPAY_WEBHOOK_SECRET
+        sync: false
+      - key: AWS_ACCESS_KEY_ID
+        sync: false
+      - key: AWS_SECRET_ACCESS_KEY
+        sync: false
       - key: MAIL_USERNAME
         sync: false
       - key: MAIL_APP_PASSWORD
         sync: false
       - key: REDIS_HOST
-        sync: false
+        fromService:
+          type: redis
+          name: society-redis
+          property: host
       - key: REDIS_PORT
-        value: "6379"
+        fromService:
+          type: redis
+          name: society-redis
+          property: port
+      # Render managed Redis does not expose a `password` fromService property;
+      # set manually in the dashboard only if internal auth or external Redis is enabled.
       - key: REDIS_PASSWORD
-        value: ""
+        sync: false
 
   - type: redis
     name: society-redis

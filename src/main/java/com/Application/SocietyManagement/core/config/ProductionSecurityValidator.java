@@ -4,6 +4,7 @@ import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.core.env.Environment;
 import org.springframework.core.env.Profiles;
 import org.springframework.stereotype.Component;
@@ -15,9 +16,12 @@ import java.util.List;
  * Validates critical security secrets at startup.
  * In production profiles ("prod" or "production"), it strictly enforces rotated,
  * cryptographically strong secrets and prevents startup if default/test credentials are used.
+ * Marked {@code @Lazy(false)} so validation runs eagerly even when
+ * {@code spring.main.lazy-initialization=true}.
  */
 @Slf4j
 @Component
+@Lazy(false)
 @RequiredArgsConstructor
 public class ProductionSecurityValidator {
 

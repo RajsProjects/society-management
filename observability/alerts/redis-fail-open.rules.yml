@@ -1,0 +1,52 @@
+# Prometheus Alert Rules for Redis Fail-Open Degradation
+#
+# Wired into observability/prometheus.yml via rule_files and mounted read-only in
+# docker-compose.yml and docker-compose.prod.yml. Note: Alertmanager notification
+# delivery is NOT configured in this repository.
+#
+# Exported Micrometer Prometheus metric names verified by HttpFilterChainIntegrationTest:
+#   - rate_limit_redis_errors_total
+#   - idempotency_redis_fallback_total{operation="claimKey|complete|releaseKey"}
+#   - idempotency_fallback_capacity_exhausted_total
+
+groups:
+  - name: redis-fail-open-security
+    rules:
+      - alert: RedisRateLimitFailOpenActive
+        expr: increase(rate_limit_redis_errors_total[2m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+          component: rate_limiter
+        annotations:
+          summary: "RateLimitingFilter is failing open due to Redis errors"
+          description: >-
+            Distributed rate limiting has encountered Redis errors for more than 2 minutes
+            on instance {{ $labels.instance }}. Traffic is being allowed fail-open; investigate
+            Redis connectivity and latency immediately.
+
+      - alert: RedisIdempotencyFallbackElevated
+        expr: sum by (instance) (increase(idempotency_redis_fallback_total[5m])) > 10
+        for: 5m
+        labels:
+          severity: warning
+          component: idempotency
+        annotations:
+          summary: "IdempotencyService is falling back to bounded in-memory storage"
+          description: >-
+            More than 10 idempotency Redis fallback operations occurred in 5 minutes on instance
+            {{ $labels.instance }}. Multi-instance deployments lose shared deduplication during
+            Redis outages.
+
+      - alert: IdempotencyFallbackCapacityExhausted
+        expr: increase(idempotency_fallback_capacity_exhausted_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+          component: idempotency
+        annotations:
+          summary: "In-memory idempotency fallback reached max capacity with unexpired entries"
+          description: >-
+            IdempotencyService rejected requests with HTTP 503 on instance {{ $labels.instance }}
+            because the bounded in-memory fallback is full of unexpired IN_PROGRESS or COMPLETED entries.
+            Restore Redis or increase app.idempotency.fallback.max-entries after checking memory headroom.

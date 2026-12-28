@@ -7,7 +7,6 @@ import com.Application.SocietyManagement.society.enums.PaymentStatus;
 import lombok.*;
 import org.springframework.data.mongodb.core.index.CompoundIndex;
 import org.springframework.data.mongodb.core.index.CompoundIndexes;
-import org.springframework.data.mongodb.core.index.Indexed;
 import org.springframework.data.mongodb.core.mapping.Document;
 
 import java.time.Instant;
@@ -15,7 +14,9 @@ import java.time.Instant;
 @Document(collection = "subscriptions")
 @CompoundIndexes({
         @CompoundIndex(def = "{'societyId': 1, 'createdAt': -1}", name = "sub_society_created_idx"),
-        @CompoundIndex(def = "{'razorpayOrderId': 1, 'societyId': 1}", name = "sub_order_society_idx")
+        @CompoundIndex(def = "{'razorpayOrderId': 1, 'societyId': 1}", name = "sub_order_society_idx"),
+        @CompoundIndex(def = "{'razorpayOrderId': 1}", unique = true, partialFilter = "{'razorpayOrderId': {'$type': 'string'}}", name = "sub_order_id_unique_idx"),
+        @CompoundIndex(def = "{'razorpayPaymentId': 1}", unique = true, partialFilter = "{'razorpayPaymentId': {'$type': 'string'}}", name = "sub_payment_id_unique_idx")
 })
 @Getter
 @Setter
@@ -35,7 +36,6 @@ public class Subscription extends BaseEntity {
     @Builder.Default
     private String currency = "INR";
 
-    @Indexed
     private String razorpayOrderId;
     private String razorpayPaymentId;
     private String razorpaySignature;

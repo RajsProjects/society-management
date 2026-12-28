@@ -5,7 +5,9 @@ import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import io.micrometer.core.instrument.MeterRegistry;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
@@ -19,9 +21,15 @@ import java.time.Duration;
 public class RateLimitingFilter extends OncePerRequestFilter {
 
     private final RedisTemplate<String, String> redisTemplate;
+    private MeterRegistry meterRegistry;
 
     public RateLimitingFilter(RedisTemplate<String, String> redisTemplate) {
         this.redisTemplate = redisTemplate;
+    }
+
+    @Autowired(required = false)
+    public void setMeterRegistry(MeterRegistry meterRegistry) {
+        this.meterRegistry = meterRegistry;
     }
 
     @org.springframework.beans.factory.annotation.Value("${security.rate-limit.max-requests:120}")
@@ -30,8 +38,8 @@ public class RateLimitingFilter extends OncePerRequestFilter {
 
     @Override
     protected void doFilterInternal(@NonNull HttpServletRequest request,
-                                    @NonNull HttpServletResponse response,
-                                    @NonNull FilterChain filterChain)
+            @NonNull HttpServletResponse response,
+            @NonNull FilterChain filterChain)
             throws ServletException, IOException {
 
         String path = request.getRequestURI();
@@ -70,16 +78,24 @@ public class RateLimitingFilter extends OncePerRequestFilter {
             }
 
         } catch (Exception e) {
-            // Redis unavailable — allow request, log warning
-            log.warn("Rate limiting unavailable: {}", e.getMessage());
+            // Redis unavailable — allow request (fail-open availability trade-off), log
+            // structured warning & record metric
+            if (meterRegistry != null) {
+                meterRegistry.counter("rate_limit.redis.errors").increment();
+            }
+            log.warn(
+                    "component=rate_limiter operation=increment mode=fail_open fail_open=true error_type={} message={}",
+                    e.getClass().getSimpleName(), e.getMessage());
         }
 
         filterChain.doFilter(request, response);
     }
 
     private String extractClientIp(HttpServletRequest request) {
-        // Rely on Spring Boot's internal proxy handling (server.forward-headers-strategy: framework)
-        // and avoid blindly trusting raw client-supplied X-Forwarded-For headers to prevent rate limiting bypass.
+        // Rely on Spring Boot's internal proxy handling
+        // (server.forward-headers-strategy: framework)
+        // and avoid blindly trusting raw client-supplied X-Forwarded-For headers to
+        // prevent rate limiting bypass.
         String remoteAddr = request.getRemoteAddr();
         return (remoteAddr != null && !remoteAddr.isBlank()) ? remoteAddr : "unknown";
     }

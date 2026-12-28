@@ -175,7 +175,7 @@ class IdempotencySecurityTest {
         // Manually claim the key in IN_PROGRESS state to simulate parallel executing thread
         String scopedKey = "idempotency:society-Beta:user-200:POST:/api/v1/subscriptions/create-order:" + idempotencyKey;
         String requestHash = "some-hash";
-        idempotencyService.claimKey(scopedKey, requestHash, 300);
+        IdempotencyClaimResult initialClaim = idempotencyService.claimKey(scopedKey, requestHash, 300);
 
         // Second incoming request while first is still executing
         MockHttpServletRequest request = new MockHttpServletRequest("POST", "/api/v1/subscriptions/create-order");
@@ -186,7 +186,7 @@ class IdempotencySecurityTest {
 
         // Ensure hash matches so it tests status check
         String computedHash = computeFilterHash(request, body.getBytes(StandardCharsets.UTF_8));
-        idempotencyService.releaseKey(scopedKey);
+        idempotencyService.releaseKey(scopedKey, initialClaim.getOwnerToken());
         idempotencyService.claimKey(scopedKey, computedHash, 300);
 
         FilterChain filterChain = mock(FilterChain.class);
@@ -239,6 +239,7 @@ class IdempotencySecurityTest {
     @Test
     @DisplayName("Validation: Idempotency-Key exceeding 256 characters returns 400 Bad Request")
     void oversizedKey_returns400BadRequest() throws Exception {
+        authenticateUser("user-400", "society-Alpha");
         String oversizedKey = "k".repeat(257);
 
         MockHttpServletRequest request = new MockHttpServletRequest("POST", "/api/v1/complaints");
@@ -256,6 +257,7 @@ class IdempotencySecurityTest {
     @Test
     @DisplayName("Required Key: Endpoint with @Idempotent(required = true) rejects request missing key")
     void requiredKeyMissing_returns400BadRequest() throws Exception {
+        authenticateUser("user-req", "society-Alpha");
         // Mock handler with @Idempotent(required = true)
         Idempotent mockAnnotation = mock(Idempotent.class);
         when(mockAnnotation.required()).thenReturn(true);
@@ -370,7 +372,7 @@ class IdempotencySecurityTest {
     }
 
     @Test
-    @DisplayName("Redis Integration: IdempotencyService uses Redis operations when RedisTemplate is present")
+    @DisplayName("Redis Integration: IdempotencyService uses fenced atomic Lua scripts for complete and release")
     void redisIntegration_usesRedisOperations() {
         @SuppressWarnings("unchecked")
         RedisTemplate<String, String> mockRedis = mock(RedisTemplate.class);
@@ -380,19 +382,28 @@ class IdempotencySecurityTest {
 
         IdempotencyService redisService = new IdempotencyService(mockRedis, objectMapper);
 
-        // When setIfAbsent returns true -> new operation
+        // When setIfAbsent returns true -> new operation with unique owner token
         when(mockOps.setIfAbsent(eq("test-key"), anyString(), any(Duration.class))).thenReturn(true);
         IdempotencyClaimResult result = redisService.claimKey("test-key", "hash123", 60);
         assertThat(result.getType()).isEqualTo(IdempotencyClaimResult.Type.NEW_OPERATION);
-        verify(mockOps).setIfAbsent(eq("test-key"), anyString(), eq(Duration.ofSeconds(60)));
+        assertThat(result.getOwnerToken()).isNotBlank();
+        verify(mockOps).setIfAbsent(eq("test-key"), contains(result.getOwnerToken()), eq(Duration.ofSeconds(60)));
 
-        // Complete operation sets the value in Redis
-        redisService.complete("test-key", "hash123", 200, "application/json", "{}".getBytes(StandardCharsets.UTF_8), 60);
-        verify(mockOps).set(eq("test-key"), anyString(), eq(Duration.ofSeconds(60)));
+        // Complete operation executes atomic Lua compare-and-complete script
+        when(mockRedis.execute(eq(IdempotencyService.COMPLETE_IF_OWNED_SCRIPT),
+                eq(java.util.Collections.singletonList("test-key")),
+                eq(result.getOwnerToken()), anyString(), eq("60"))).thenReturn(1L);
+        IdempotencyService.CompletionStatus status = redisService.complete(
+                "test-key", "hash123", result.getOwnerToken(), 200, "application/json",
+                "{}".getBytes(StandardCharsets.UTF_8), 60);
+        assertThat(status).isEqualTo(IdempotencyService.CompletionStatus.COMPLETED);
 
-        // Release key deletes the Redis key
-        redisService.releaseKey("test-key");
-        verify(mockRedis).delete("test-key");
+        // Release key executes atomic Lua compare-and-delete script (never unconditional redis.delete)
+        when(mockRedis.execute(eq(IdempotencyService.RELEASE_IF_OWNED_SCRIPT),
+                eq(java.util.Collections.singletonList("test-key")),
+                eq(result.getOwnerToken()))).thenReturn(1L);
+        assertThat(redisService.releaseKey("test-key", result.getOwnerToken())).isTrue();
+        verify(mockRedis, never()).delete(anyString());
     }
 
     private String computeFilterHash(HttpServletRequest request, byte[] body) {
