@@ -3444,6 +3444,7 @@ body {
 .plan-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(260px, 420px));
+  justify-content: center;
   gap: 16px;
 }
 

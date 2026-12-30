@@ -274,6 +274,7 @@
       }
     } catch (err) {
       if (err && (err.status === 401 || err.status === 403)) {
+        clearBillingCheckoutState();
         Session.clear();
         showAuthScreen('Your session is no longer valid. Please sign in again.');
         return;
@@ -336,6 +337,7 @@
   }
 
   window.logout = function () {
+    clearBillingCheckoutState();
     Session.clear();
     showAuthScreen();
   };
@@ -2211,6 +2213,7 @@
   let billingCheckoutInFlight = false;
   let billingCheckoutLabel = '';
   let pendingOrderAttempt = null; // { key, societyId } — reused only for retrying the same logical create-order
+  let pendingVerification = null; // In-memory only: { societyId, razorpayOrderId, razorpayPaymentId, razorpaySignature, idempotencyKey }
 
   function newIdempotencyKey(prefix) {
     if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -2233,6 +2236,28 @@
     billingCheckoutInFlight = Boolean(inFlight);
     billingCheckoutLabel = billingCheckoutInFlight ? (label || 'Processing...') : '';
     renderPlanGrid();
+  }
+
+  function clearBillingCheckoutState() {
+    billingCheckoutInFlight = false;
+    billingCheckoutLabel = '';
+    pendingOrderAttempt = null;
+    pendingVerification = null;
+    renderPlanGrid();
+  }
+
+  function isAmbiguousVerificationError(err) {
+    const status = err && typeof err.status === 'number' ? err.status : 0;
+    if (status === 0 || status >= 500 || status === 429) {
+      return true;
+    }
+    if (status === 409) {
+      // Backend returns 409 both for IdempotencyFilter IN_PROGRESS (safe to retry)
+      // and for SubscriptionService INVALID_STATE ("cannot be activated from its current payment status").
+      const msg = String((err && err.message) || '').toLowerCase();
+      return !msg.includes('cannot be activated from its current payment status');
+    }
+    return false;
   }
 
   /* -------------------------------------------------------------------------
@@ -2351,12 +2376,17 @@
     const isActiveStandard =
       state.society.plan === SUBSCRIPTION_PLAN.key &&
       state.society.subscriptionStatus === 'ACTIVE';
-    const idleLabel = isActiveStandard
-      ? 'Renew for 28 days'
-      : 'Subscribe — ' + SUBSCRIPTION_PLAN.price;
+    const hasPendingVerification = Boolean(pendingVerification);
+    const idleLabel = hasPendingVerification
+      ? 'Retry Verification'
+      : (isActiveStandard ? 'Renew for 28 days' : 'Subscribe — ' + SUBSCRIPTION_PLAN.price);
     const label = billingCheckoutInFlight
       ? (billingCheckoutLabel || 'Processing...')
       : idleLabel;
+    const clickHandler = hasPendingVerification ? 'retryPendingVerification()' : 'handleSubscribePlan()';
+    const pendingNotice = hasPendingVerification
+      ? `<p class="inline-note" role="status" style="margin: 4px 0 0;">Payment was submitted, but confirmation is still pending. Do not start another payment — click Retry Verification (or Refresh after reloading this page). Pending verification state is kept in memory for this tab only; Razorpay webhooks reconcile captured payments automatically.</p>`
+      : '';
 
     grid.innerHTML = `
       <div class="plan-card ${isActiveStandard ? 'current' : ''}">
@@ -2365,7 +2395,8 @@
           <span class="plan-price">${escape(SUBSCRIPTION_PLAN.price)} <small>${escape(SUBSCRIPTION_PLAN.period)}</small></span>
         </div>
         <p class="plan-capacity">${escape(SUBSCRIPTION_PLAN.capacity)}</p>
-        <button type="button" id="subscribePlanBtn" class="btn-primary-action" ${billingCheckoutInFlight ? 'disabled aria-busy="true"' : ''} onclick="handleSubscribePlan()">
+        ${pendingNotice}
+        <button type="button" id="subscribePlanBtn" class="btn-primary-action" ${billingCheckoutInFlight ? 'disabled aria-busy="true"' : ''} onclick="${clickHandler}">
           ${escape(label)}
         </button>
       </div>
@@ -2391,7 +2422,7 @@
   };
 
   window.handleSubscribePlan = function () {
-    if (billingCheckoutInFlight) return;
+    if (billingCheckoutInFlight || pendingVerification) return;
     const isActiveStandard =
       state.society.plan === SUBSCRIPTION_PLAN.key &&
       state.society.subscriptionStatus === 'ACTIVE';
@@ -2402,7 +2433,7 @@
     confirmAction(
       prompt,
       function () { startPlanCheckout(); },
-      { confirmLabel: 'Continue to payment' }
+      { confirmLabel: 'Continue to payment', danger: false }
     );
   };
 
@@ -2412,19 +2443,38 @@
     if (window.Razorpay) return Promise.resolve(true);
     if (razorpayScriptPromise) return razorpayScriptPromise;
 
-    razorpayScriptPromise = new Promise(function (resolve) {
-      const script = document.createElement('script');
-      script.src = 'https://checkout.razorpay.com/v1/checkout.js';
-      script.async = true;
-      script.onload = function () { resolve(true); };
-      script.onerror = function () { resolve(false); };
-      document.head.appendChild(script);
+    const script = document.createElement('script');
+    script.src = 'https://checkout.razorpay.com/v1/checkout.js';
+    script.async = true;
+
+    const loadPromise = new Promise(function (resolve) {
+      script.onload = function () {
+        if (window.Razorpay) {
+          resolve(true);
+          return;
+        }
+        if (razorpayScriptPromise === loadPromise) {
+          razorpayScriptPromise = null;
+        }
+        if (typeof script.remove === 'function') script.remove();
+        resolve(false);
+      };
+      script.onerror = function () {
+        if (razorpayScriptPromise === loadPromise) {
+          razorpayScriptPromise = null;
+        }
+        if (typeof script.remove === 'function') script.remove();
+        resolve(false);
+      };
     });
-    return razorpayScriptPromise;
+
+    razorpayScriptPromise = loadPromise;
+    document.head.appendChild(script);
+    return loadPromise;
   }
 
   async function startPlanCheckout() {
-    if (billingCheckoutInFlight) return;
+    if (billingCheckoutInFlight || pendingVerification) return;
     setBillingCheckoutInFlight(true, 'Creating order...');
 
     const orderKey = getOrCreateOrderIdempotencyKey();
@@ -2474,7 +2524,7 @@
         handler: function (response) {
           paymentHandlerInvoked = true;
           pendingOrderAttempt = null;
-          verifyPlanPayment(response);
+          verifyPlanPayment(response, false);
         },
         modal: {
           ondismiss: function () {
@@ -2494,25 +2544,71 @@
     }
   }
 
-  async function verifyPlanPayment(response) {
-    setBillingCheckoutInFlight(true, 'Verifying payment...');
-    const verifyKey = response && response.razorpay_order_id && response.razorpay_payment_id
-      ? 'sub-verify-' + response.razorpay_order_id + '-' + response.razorpay_payment_id
+  function createPendingVerification(response) {
+    const orderId = response && response.razorpay_order_id ? response.razorpay_order_id : '';
+    const paymentId = response && response.razorpay_payment_id ? response.razorpay_payment_id : '';
+    const signature = response && response.razorpay_signature ? response.razorpay_signature : '';
+    const idempotencyKey = orderId && paymentId
+      ? 'sub-verify-' + orderId + '-' + paymentId
       : newIdempotencyKey('sub-verify');
+    return {
+      societyId: Session.societyId || state.society.id || '',
+      razorpayOrderId: orderId,
+      razorpayPaymentId: paymentId,
+      razorpaySignature: signature,
+      idempotencyKey: idempotencyKey
+    };
+  }
+
+  window.retryPendingVerification = function () {
+    if (billingCheckoutInFlight || !pendingVerification) return;
+    const currentSocietyId = Session.societyId || state.society.id || '';
+    if (pendingVerification.societyId !== currentSocietyId) {
+      pendingVerification = null;
+      renderPlanGrid();
+      return;
+    }
+    return verifyPlanPayment(pendingVerification, true);
+  };
+
+  async function verifyPlanPayment(responseOrPending, isRetry) {
+    const verification = isRetry
+      ? responseOrPending
+      : createPendingVerification(responseOrPending);
+    pendingVerification = verification;
+    setBillingCheckoutInFlight(true, isRetry ? 'Retrying verification...' : 'Verifying payment...');
     try {
       await Api.post(
         '/subscriptions/verify-payment',
         {
-          razorpayOrderId: response.razorpay_order_id,
-          razorpayPaymentId: response.razorpay_payment_id,
-          razorpaySignature: response.razorpay_signature
+          razorpayOrderId: verification.razorpayOrderId,
+          razorpayPaymentId: verification.razorpayPaymentId,
+          razorpaySignature: verification.razorpaySignature
         },
-        { headers: { 'Idempotency-Key': verifyKey } }
+        { headers: { 'Idempotency-Key': verification.idempotencyKey } }
       );
+      pendingVerification = null;
+      pendingOrderAttempt = null;
       showFloatingToast('Payment verified. Your 28-day subscription is active.');
       await window.refreshBilling();
     } catch (err) {
-      showErrorToast(err, 'Payment verification failed');
+      const status = err && typeof err.status === 'number' ? err.status : 0;
+      if (status === 401) {
+        // Session expired: samaaj:unauthorized listener clears local checkout state.
+        clearBillingCheckoutState();
+        return;
+      }
+      if (isAmbiguousVerificationError(err)) {
+        // Keep pendingVerification intact so the user cannot start a duplicate payment
+        // before retrying verification of this submitted payment.
+        showFloatingToast('Payment was submitted, but confirmation is still pending. Please click Retry Verification before starting another payment.', 'error');
+      } else {
+        // Definitive rejection (400 invalid signature, 403 denied, 404 order missing,
+        // 422 key mismatch, or 409 INVALID_STATE from SubscriptionService).
+        pendingVerification = null;
+        pendingOrderAttempt = null;
+        showErrorToast(err, 'Payment verification failed');
+      }
     } finally {
       setBillingCheckoutInFlight(false);
     }
@@ -2699,6 +2795,7 @@
 
   // A 401 anywhere in the app means the session is gone - drop straight back to sign in.
   window.addEventListener('samaaj:unauthorized', function () {
+    clearBillingCheckoutState();
     Session.clear();
     showAuthScreen('Your session has expired. Please sign in again.');
   });
