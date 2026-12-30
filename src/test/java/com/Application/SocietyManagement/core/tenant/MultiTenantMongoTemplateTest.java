@@ -932,87 +932,98 @@ class MultiTenantMongoTemplateTest {
                 });
         }
 
-    @Test
-    @DisplayName("executeQuery suspends INTERNAL_DEPTH for custom CursorPreparer and keeps internal helpers private")
-    void executeQuery_suspendsInternalDepthForCursorPreparer_andHelpersStayPrivate() throws Exception {
-        // Confirm privilege/isolation helpers are not package-accessible
-        for (var method : MultiTenantMongoTemplate.class.getDeclaredMethods()) {
-            if (java.util.Set.of(
-                    "withInternalExecution",
-                    "withInternalExecutionVoid",
-                    "withSuspendedInternalExecution",
-                    "withSuspendedInternalExecutionVoid",
-                    "wrapCallbackHandler",
-                    "wrapCursorPreparer").contains(method.getName())) {
-                assertThat(java.lang.reflect.Modifier.isPrivate(method.getModifiers()))
-                        .as("Helper %s must remain private", method.getName())
-                        .isTrue();
-            }
+        @Test
+        @DisplayName("executeQuery suspends INTERNAL_DEPTH for custom CursorPreparer and keeps internal helpers private")
+        void executeQuery_suspendsInternalDepthForCursorPreparer_andHelpersStayPrivate() throws Exception {
+                // Confirm privilege/isolation helpers are not package-accessible
+                for (var method : MultiTenantMongoTemplate.class.getDeclaredMethods()) {
+                        if (java.util.Set.of(
+                                        "withInternalExecution",
+                                        "withInternalExecutionVoid",
+                                        "withSuspendedInternalExecution",
+                                        "withSuspendedInternalExecutionVoid",
+                                        "wrapCallbackHandler",
+                                        "wrapCursorPreparer").contains(method.getName())) {
+                                assertThat(java.lang.reflect.Modifier.isPrivate(method.getModifiers()))
+                                                .as("Helper %s must remain private", method.getName())
+                                                .isTrue();
+                        }
+                }
+
+                SecurityContextHolder.getContext().setAuthentication(
+                                new UsernamePasswordAuthenticationToken("admin@alpha.com", "pass",
+                                                List.of(new SimpleGrantedAuthority("ROLE_ADMIN"))));
+                TenantContext.setSocietyId("soc-alpha");
+
+                com.mongodb.client.MongoDatabase db = org.mockito.Mockito.mock(com.mongodb.client.MongoDatabase.class);
+                @SuppressWarnings("unchecked")
+                com.mongodb.client.MongoCollection<Document> col = org.mockito.Mockito
+                                .mock(com.mongodb.client.MongoCollection.class);
+                @SuppressWarnings("unchecked")
+                com.mongodb.client.FindIterable<Document> iterable = org.mockito.Mockito
+                                .mock(com.mongodb.client.FindIterable.class);
+                @SuppressWarnings("unchecked")
+                com.mongodb.client.MongoCursor<Document> cursor = org.mockito.Mockito
+                                .mock(com.mongodb.client.MongoCursor.class);
+
+                org.mockito.Mockito.when(mongoDatabaseFactory.getMongoDatabase()).thenReturn(db);
+                org.mockito.Mockito.when(db.getCollection("complaints", Document.class)).thenReturn(col);
+                org.mockito.Mockito.when(col.withReadPreference(com.mongodb.ReadPreference.primary())).thenReturn(col);
+                org.mockito.Mockito.when(col.find(
+                                org.mockito.ArgumentMatchers.any(org.bson.conversions.Bson.class),
+                                org.mockito.ArgumentMatchers.eq(Document.class))).thenReturn(iterable);
+                org.mockito.Mockito.when(iterable.projection(org.mockito.ArgumentMatchers.any())).thenReturn(iterable);
+                org.mockito.Mockito.when(iterable.iterator()).thenReturn(cursor);
+                org.mockito.Mockito.when(cursor.hasNext()).thenReturn(false);
+
+                java.util.concurrent.atomic.AtomicBoolean hasReadPrefRan = new java.util.concurrent.atomic.AtomicBoolean(
+                                false);
+                java.util.concurrent.atomic.AtomicBoolean getReadPrefRan = new java.util.concurrent.atomic.AtomicBoolean(
+                                false);
+                java.util.concurrent.atomic.AtomicBoolean prepareRan = new java.util.concurrent.atomic.AtomicBoolean(
+                                false);
+
+                org.springframework.data.mongodb.core.CursorPreparer custom = new org.springframework.data.mongodb.core.CursorPreparer() {
+                        private void assertNoInternalPrivilege() {
+                                assertThatThrownBy(() -> template.getDb()).isInstanceOf(AccessDeniedException.class);
+                                assertThatThrownBy(() -> template.getMongoDatabaseFactory())
+                                                .isInstanceOf(AccessDeniedException.class);
+                                assertThatThrownBy(() -> template.getCollection("complaints"))
+                                                .isInstanceOf(AccessDeniedException.class);
+                                assertThatThrownBy(() -> template.executeCommand("{ ping: 1 }"))
+                                                .isInstanceOf(AccessDeniedException.class);
+                                assertThatThrownBy(() -> template.execute("complaints", c -> null))
+                                                .isInstanceOf(AccessDeniedException.class);
+                        }
+
+                        @Override
+                        public boolean hasReadPreference() {
+                                hasReadPrefRan.set(true);
+                                assertNoInternalPrivilege();
+                                return true;
+                        }
+
+                        @Override
+                        public com.mongodb.ReadPreference getReadPreference() {
+                                getReadPrefRan.set(true);
+                                assertNoInternalPrivilege();
+                                return com.mongodb.ReadPreference.primary();
+                        }
+
+                        @Override
+                        public com.mongodb.client.FindIterable<Document> prepare(
+                                        com.mongodb.client.FindIterable<Document> findIterable) {
+                                prepareRan.set(true);
+                                assertNoInternalPrivilege();
+                                return findIterable;
+                        }
+                };
+
+                template.executeQuery(new Query(), "complaints", doc -> {
+                }, custom);
+
+                assertThat(hasReadPrefRan.get()).isTrue();
+                assertThat(getReadPrefRan.get()).isTrue();
+                assertThat(prepareRan.get()).isTrue();
         }
-
-        SecurityContextHolder.getContext().setAuthentication(
-                new UsernamePasswordAuthenticationToken("admin@alpha.com", "pass",
-                        List.of(new SimpleGrantedAuthority("ROLE_ADMIN"))));
-        TenantContext.setSocietyId("soc-alpha");
-
-        com.mongodb.client.MongoDatabase db = org.mockito.Mockito.mock(com.mongodb.client.MongoDatabase.class);
-        @SuppressWarnings("unchecked")
-        com.mongodb.client.MongoCollection<Document> col = org.mockito.Mockito.mock(com.mongodb.client.MongoCollection.class);
-        @SuppressWarnings("unchecked")
-        com.mongodb.client.FindIterable<Document> iterable = org.mockito.Mockito.mock(com.mongodb.client.FindIterable.class);
-        @SuppressWarnings("unchecked")
-        com.mongodb.client.MongoCursor<Document> cursor = org.mockito.Mockito.mock(com.mongodb.client.MongoCursor.class);
-
-        org.mockito.Mockito.when(mongoDatabaseFactory.getMongoDatabase()).thenReturn(db);
-        org.mockito.Mockito.when(db.getCollection("complaints", Document.class)).thenReturn(col);
-        org.mockito.Mockito.when(col.withReadPreference(com.mongodb.ReadPreference.primary())).thenReturn(col);
-        org.mockito.Mockito.when(col.find(
-                org.mockito.ArgumentMatchers.any(org.bson.conversions.Bson.class),
-                org.mockito.ArgumentMatchers.eq(Document.class))).thenReturn(iterable);
-        org.mockito.Mockito.when(iterable.projection(org.mockito.ArgumentMatchers.any())).thenReturn(iterable);
-        org.mockito.Mockito.when(iterable.iterator()).thenReturn(cursor);
-        org.mockito.Mockito.when(cursor.hasNext()).thenReturn(false);
-
-        java.util.concurrent.atomic.AtomicBoolean hasReadPrefRan = new java.util.concurrent.atomic.AtomicBoolean(false);
-        java.util.concurrent.atomic.AtomicBoolean getReadPrefRan = new java.util.concurrent.atomic.AtomicBoolean(false);
-        java.util.concurrent.atomic.AtomicBoolean prepareRan = new java.util.concurrent.atomic.AtomicBoolean(false);
-
-        org.springframework.data.mongodb.core.CursorPreparer custom = new org.springframework.data.mongodb.core.CursorPreparer() {
-            private void assertNoInternalPrivilege() {
-                assertThatThrownBy(() -> template.getDb()).isInstanceOf(AccessDeniedException.class);
-                assertThatThrownBy(() -> template.getMongoDatabaseFactory()).isInstanceOf(AccessDeniedException.class);
-                assertThatThrownBy(() -> template.getCollection("complaints")).isInstanceOf(AccessDeniedException.class);
-                assertThatThrownBy(() -> template.executeCommand("{ ping: 1 }")).isInstanceOf(AccessDeniedException.class);
-                assertThatThrownBy(() -> template.execute("complaints", c -> null)).isInstanceOf(AccessDeniedException.class);
-            }
-
-            @Override
-            public boolean hasReadPreference() {
-                hasReadPrefRan.set(true);
-                assertNoInternalPrivilege();
-                return true;
-            }
-
-            @Override
-            public com.mongodb.ReadPreference getReadPreference() {
-                getReadPrefRan.set(true);
-                assertNoInternalPrivilege();
-                return com.mongodb.ReadPreference.primary();
-            }
-
-            @Override
-            public com.mongodb.client.FindIterable<Document> prepare(
-                    com.mongodb.client.FindIterable<Document> findIterable) {
-                prepareRan.set(true);
-                assertNoInternalPrivilege();
-                return findIterable;
-            }
-        };
-
-        template.executeQuery(new Query(), "complaints", doc -> { }, custom);
-
-        assertThat(hasReadPrefRan.get()).isTrue();
-        assertThat(getReadPrefRan.get()).isTrue();
-        assertThat(prepareRan.get()).isTrue();
-    }
 }

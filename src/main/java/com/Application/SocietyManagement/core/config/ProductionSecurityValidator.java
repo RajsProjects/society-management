@@ -4,20 +4,26 @@ import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.core.env.Environment;
 import org.springframework.core.env.Profiles;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Validates critical security secrets at startup.
  * In production profiles ("prod" or "production"), it strictly enforces rotated,
- * cryptographically strong secrets and prevents startup if default/test credentials are used.
+ * cryptographically strong secrets and explicit Razorpay payment mode alignment
+ * ({@code RAZORPAY_MODE=test|live}) decoupled from the Spring profile.
+ * Marked {@code @Lazy(false)} so validation runs eagerly even when
+ * {@code spring.main.lazy-initialization=true}.
  */
 @Slf4j
 @Component
+@Lazy(false)
 @RequiredArgsConstructor
 public class ProductionSecurityValidator {
 
@@ -34,6 +40,9 @@ public class ProductionSecurityValidator {
 
     @Value("${platform.admin.email:}")
     private String adminEmail;
+
+    @Value("${razorpay.mode:}")
+    private String razorpayMode;
 
     @Value("${razorpay.key-id:}")
     private String razorpayKeyId;
@@ -82,15 +91,28 @@ public class ProductionSecurityValidator {
             violations.add("PLATFORM_ADMIN_EMAIL must be a valid production operational address.");
         }
 
-        // 5. Razorpay Credentials Verification
-        if (razorpayKeyId == null || razorpayKeyId.isBlank() || razorpayKeyId.startsWith("rzp_test_") || "dummy".equalsIgnoreCase(razorpayKeyId)) {
-            violations.add("RAZORPAY_KEY_ID must be a live production key ('rzp_live_...') in production profile.");
+        // 5. Razorpay Mode & Credentials Verification (explicitly decoupled from Spring profile)
+        String normalizedMode = razorpayMode != null ? razorpayMode.trim().toLowerCase(Locale.ROOT) : "";
+        boolean isTestMode = "test".equals(normalizedMode);
+        boolean isLiveMode = "live".equals(normalizedMode);
+        if (!isTestMode && !isLiveMode) {
+            violations.add("RAZORPAY_MODE must be explicitly set to 'test' or 'live' in production profile.");
         }
-        if (razorpayKeySecret == null || razorpayKeySecret.isBlank() || "dummy".equalsIgnoreCase(razorpayKeySecret)) {
-            violations.add("RAZORPAY_KEY_SECRET must be set to a valid production secret in production profile.");
+
+        String trimmedKeyId = razorpayKeyId != null ? razorpayKeyId.trim() : "";
+        if (trimmedKeyId.isBlank() || trimmedKeyId.toLowerCase(Locale.ROOT).contains("dummy")) {
+            violations.add("RAZORPAY_KEY_ID must be configured to a valid non-dummy key matching RAZORPAY_MODE.");
+        } else if (isTestMode && (!trimmedKeyId.startsWith("rzp_test_") || trimmedKeyId.length() <= "rzp_test_".length())) {
+            violations.add("RAZORPAY_KEY_ID must start with 'rzp_test_' when RAZORPAY_MODE=test (live keys are rejected).");
+        } else if (isLiveMode && (!trimmedKeyId.startsWith("rzp_live_") || trimmedKeyId.length() <= "rzp_live_".length())) {
+            violations.add("RAZORPAY_KEY_ID must start with 'rzp_live_' when RAZORPAY_MODE=live (test keys are rejected).");
         }
-        if (razorpayWebhookSecret == null || razorpayWebhookSecret.isBlank() || "dummy".equalsIgnoreCase(razorpayWebhookSecret)) {
-            violations.add("RAZORPAY_WEBHOOK_SECRET must be configured for webhook signature validation in production.");
+
+        if (razorpayKeySecret == null || razorpayKeySecret.isBlank() || "dummy".equalsIgnoreCase(razorpayKeySecret.trim())) {
+            violations.add("RAZORPAY_KEY_SECRET must be set to a valid non-dummy secret matching RAZORPAY_MODE.");
+        }
+        if (razorpayWebhookSecret == null || razorpayWebhookSecret.isBlank() || "dummy".equalsIgnoreCase(razorpayWebhookSecret.trim())) {
+            violations.add("RAZORPAY_WEBHOOK_SECRET must be set to a valid non-dummy secret for webhook signature validation.");
         }
 
         if (!violations.isEmpty()) {
@@ -103,6 +125,6 @@ public class ProductionSecurityValidator {
                     + " unrotated or insecure secrets. Please provide real production secrets via environment variables.");
         }
 
-        log.info("Production security secrets verified: All required secrets are rotated and hardened.");
+        log.info("Production security secrets verified (RAZORPAY_MODE={}): All required secrets are configured.", normalizedMode);
     }
 }

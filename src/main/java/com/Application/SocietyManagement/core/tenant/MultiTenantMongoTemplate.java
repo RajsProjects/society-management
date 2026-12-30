@@ -564,33 +564,18 @@ public class MultiTenantMongoTemplate extends MongoTemplate {
     }
 
     @Override
-    public UpdateResult updateFirst(Query query, UpdateDefinition update, Class<?> entityClass, String collectionName) {
-        String tenantId = resolveRequiredTenantId(entityClass, collectionName, "updateFirst");
+    protected UpdateResult doUpdate(String collectionName, Query query, UpdateDefinition update, Class<?> entityClass,
+            boolean upsert, boolean multi) {
+        // Spring Data MongoDB 4.5.x routes all 9 updateFirst/updateMulti/upsert overloads
+        // directly to doUpdate(); intercepting here closes the 3-arg overload bypass and
+        // ensures INTERNAL_DEPTH is active for super.execute(...).
+        String operation = upsert ? "upsert" : (multi ? "updateMulti" : "updateFirst");
+        String tenantId = resolveRequiredTenantId(entityClass, collectionName, operation);
         if (tenantId != null) {
             applyTenantFilter(query, entityClass, collectionName, tenantId);
             validateTenantUpdate(update, tenantId);
         }
-        return withInternalExecution(() -> super.updateFirst(query, update, entityClass, collectionName));
-    }
-
-    @Override
-    public UpdateResult updateMulti(Query query, UpdateDefinition update, Class<?> entityClass, String collectionName) {
-        String tenantId = resolveRequiredTenantId(entityClass, collectionName, "updateMulti");
-        if (tenantId != null) {
-            applyTenantFilter(query, entityClass, collectionName, tenantId);
-            validateTenantUpdate(update, tenantId);
-        }
-        return withInternalExecution(() -> super.updateMulti(query, update, entityClass, collectionName));
-    }
-
-    @Override
-    public UpdateResult upsert(Query query, UpdateDefinition update, Class<?> entityClass, String collectionName) {
-        String tenantId = resolveRequiredTenantId(entityClass, collectionName, "upsert");
-        if (tenantId != null) {
-            applyTenantFilter(query, entityClass, collectionName, tenantId);
-            validateTenantUpdate(update, tenantId);
-        }
-        return withInternalExecution(() -> super.upsert(query, update, entityClass, collectionName));
+        return withInternalExecution(() -> super.doUpdate(collectionName, query, update, entityClass, upsert, multi));
     }
 
     @Override

@@ -40,9 +40,28 @@ class WebhookServiceTest {
     }
 
     private String createPayload(String event, String orderId, String paymentId, String errorDesc) throws Exception {
+        return createPayload(event, orderId, paymentId, 499900L, "INR",
+                "payment.captured".equals(event) ? "captured" : "failed", errorDesc);
+    }
+
+    private String createPayload(String event, String orderId, String paymentId, Long amount, String currency,
+            String status, String errorDesc) throws Exception {
         JSONObject paymentEntity = new JSONObject();
-        paymentEntity.put("id", paymentId);
-        paymentEntity.put("order_id", orderId);
+        if (paymentId != null) {
+            paymentEntity.put("id", paymentId);
+        }
+        if (orderId != null) {
+            paymentEntity.put("order_id", orderId);
+        }
+        if (amount != null) {
+            paymentEntity.put("amount", amount);
+        }
+        if (currency != null) {
+            paymentEntity.put("currency", currency);
+        }
+        if (status != null) {
+            paymentEntity.put("status", status);
+        }
         if (errorDesc != null) {
             paymentEntity.put("error_description", errorDesc);
         }
@@ -78,7 +97,10 @@ class WebhookServiceTest {
         String signature = Utils.getHash(payload, WEBHOOK_SECRET);
 
         Subscription subscription = Subscription.builder()
+                .societyId("soc-cap-1")
                 .razorpayOrderId("order_cap_123")
+                .amount(499900L)
+                .currency("INR")
                 .paymentStatus(PaymentStatus.PENDING)
                 .build();
 
@@ -112,6 +134,7 @@ class WebhookServiceTest {
         String signature = Utils.getHash(payload, WEBHOOK_SECRET);
 
         Subscription subscription = Subscription.builder()
+                .societyId("soc-fail-1")
                 .razorpayOrderId("order_fail_123")
                 .paymentStatus(PaymentStatus.PENDING)
                 .build();
@@ -122,9 +145,8 @@ class WebhookServiceTest {
         boolean handled = webhookService.handleWebhook(payload, signature);
 
         assertThat(handled).isTrue();
-        assertThat(subscription.getPaymentStatus()).isEqualTo(PaymentStatus.FAILED);
-        assertThat(subscription.getFailureReason()).isEqualTo("Insufficient balance");
-        verify(subscriptionRepository).save(subscription);
+        verify(subscriptionService).markPaymentFailed(subscription, "Insufficient balance");
+        verify(subscriptionRepository, never()).save(any());
     }
 
     @Test
@@ -134,6 +156,7 @@ class WebhookServiceTest {
         String signature = Utils.getHash(payload, WEBHOOK_SECRET);
 
         Subscription subscription = Subscription.builder()
+                .societyId("soc-ok-1")
                 .razorpayOrderId("order_already_success")
                 .paymentStatus(PaymentStatus.SUCCESS)
                 .build();
@@ -159,5 +182,137 @@ class WebhookServiceTest {
         boolean handled = webhookService.handleWebhook(payload, signature);
 
         assertThat(handled).isTrue();
+    }
+
+    @Test
+    @DisplayName("payment.captured rejects amount mismatch (e.g., rupees vs paise)")
+    void handleWebhook_paymentCaptured_amountMismatch_rejected() throws Exception {
+        String payload = createPayload("payment.captured", "order_amt_1", "pay_amt_1", 4999L, "INR", "captured", null);
+        String signature = Utils.getHash(payload, WEBHOOK_SECRET);
+        Subscription sub = Subscription.builder()
+                .societyId("soc-1").razorpayOrderId("order_amt_1").amount(499900L).currency("INR")
+                .paymentStatus(PaymentStatus.PENDING).build();
+        when(subscriptionRepository.findByRazorpayOrderId("order_amt_1")).thenReturn(Optional.of(sub));
+
+        assertThat(webhookService.handleWebhook(payload, signature)).isFalse();
+        verifyNoInteractions(subscriptionService);
+    }
+
+    @Test
+    @DisplayName("payment.captured rejects negative, zero, fractional, string, boolean, non-finite, and out-of-range amounts")
+    void handleWebhook_paymentCaptured_invalidNumericAmounts_rejected() throws Exception {
+        String[] badAmounts = {
+                "-499900",
+                "0",
+                "499900.5",
+                "\"499900\"",
+                "true",
+                "null",
+                "99999999999999999999999999999",
+                "1e308",
+                "NaN",
+                "Infinity"
+        };
+        for (String bad : badAmounts) {
+            String raw = "{\"event\":\"payment.captured\",\"payload\":{\"payment\":{\"entity\":{"
+                    + "\"id\":\"pay_bad\",\"order_id\":\"order_bad\",\"amount\":" + bad
+                    + ",\"currency\":\"INR\",\"status\":\"captured\"}}}}";
+            assertThat(webhookService.handleWebhook(raw, Utils.getHash(raw, WEBHOOK_SECRET)))
+                    .as("Expected webhook amount %s to be rejected", bad)
+                    .isFalse();
+        }
+        verifyNoInteractions(subscriptionRepository);
+        verifyNoInteractions(subscriptionService);
+    }
+
+    @Test
+    @DisplayName("payment.captured rejects zero-amount persisted subscription even if webhook sends matching 499900")
+    void handleWebhook_paymentCaptured_zeroPersistedAmount_rejected() throws Exception {
+        String payload = createPayload("payment.captured", "order_zero_db", "pay_z", 499900L, "INR", "captured", null);
+        String signature = Utils.getHash(payload, WEBHOOK_SECRET);
+        Subscription sub = Subscription.builder()
+                .societyId("soc-1").razorpayOrderId("order_zero_db").amount(0L).currency("INR")
+                .paymentStatus(PaymentStatus.PENDING).build();
+        when(subscriptionRepository.findByRazorpayOrderId("order_zero_db")).thenReturn(Optional.of(sub));
+
+        assertThat(webhookService.handleWebhook(payload, signature)).isFalse();
+        verifyNoInteractions(subscriptionService);
+    }
+
+    @Test
+    @DisplayName("payment.captured keeps historical BASIC subscription amount validation working")
+    void handleWebhook_paymentCaptured_historicalLegacySubscription_succeeds() throws Exception {
+        String payload = createPayload("payment.captured", "order_legacy_wh", "pay_legacy_wh", 99900L, "INR",
+                "captured", null);
+        String signature = Utils.getHash(payload, WEBHOOK_SECRET);
+        Subscription legacy = Subscription.builder()
+                .societyId("soc-legacy").razorpayOrderId("order_legacy_wh").amount(99900L).currency("INR")
+                .paymentStatus(PaymentStatus.PENDING).build();
+        when(subscriptionRepository.findByRazorpayOrderId("order_legacy_wh")).thenReturn(Optional.of(legacy));
+
+        assertThat(webhookService.handleWebhook(payload, signature)).isTrue();
+        verify(subscriptionService).activateSubscription(legacy, "pay_legacy_wh", "verified-via-webhook");
+    }
+
+    @Test
+    @DisplayName("payment.captured rejects currency mismatch")
+    void handleWebhook_paymentCaptured_currencyMismatch_rejected() throws Exception {
+        String payload = createPayload("payment.captured", "order_cur_1", "pay_cur_1", 499900L, "USD", "captured",
+                null);
+        String signature = Utils.getHash(payload, WEBHOOK_SECRET);
+        Subscription sub = Subscription.builder()
+                .societyId("soc-1").razorpayOrderId("order_cur_1").amount(499900L).currency("INR")
+                .paymentStatus(PaymentStatus.PENDING).build();
+        when(subscriptionRepository.findByRazorpayOrderId("order_cur_1")).thenReturn(Optional.of(sub));
+
+        assertThat(webhookService.handleWebhook(payload, signature)).isFalse();
+        verifyNoInteractions(subscriptionService);
+    }
+
+    @Test
+    @DisplayName("payment.captured rejects missing payment ID, non-captured status, order mismatch, and missing societyId")
+    void handleWebhook_paymentCaptured_invalidPaymentOrTenant_rejected() throws Exception {
+        // Missing payment ID
+        String noPayId = createPayload("payment.captured", "order_np", "  ", 499900L, "INR", "captured", null);
+        assertThat(webhookService.handleWebhook(noPayId, Utils.getHash(noPayId, WEBHOOK_SECRET))).isFalse();
+
+        // Non-captured status
+        String authOnly = createPayload("payment.captured", "order_st", "pay_1", 499900L, "INR", "authorized", null);
+        assertThat(webhookService.handleWebhook(authOnly, Utils.getHash(authOnly, WEBHOOK_SECRET))).isFalse();
+
+        // Order ID mismatch against persisted subscription
+        String orderPayload = createPayload("payment.captured", "order_req", "pay_1", 499900L, "INR", "captured", null);
+        Subscription mismatched = Subscription.builder()
+                .societyId("soc-1").razorpayOrderId("order_other").amount(499900L).currency("INR")
+                .paymentStatus(PaymentStatus.PENDING).build();
+        when(subscriptionRepository.findByRazorpayOrderId("order_req")).thenReturn(Optional.of(mismatched));
+        assertThat(webhookService.handleWebhook(orderPayload, Utils.getHash(orderPayload, WEBHOOK_SECRET))).isFalse();
+
+        // Missing societyId on persisted subscription
+        String noSocPayload = createPayload("payment.captured", "order_nosoc", "pay_2", 499900L, "INR", "captured",
+                null);
+        Subscription noSocSub = Subscription.builder()
+                .societyId(null).razorpayOrderId("order_nosoc").amount(499900L).currency("INR")
+                .paymentStatus(PaymentStatus.PENDING).build();
+        when(subscriptionRepository.findByRazorpayOrderId("order_nosoc")).thenReturn(Optional.of(noSocSub));
+        assertThat(webhookService.handleWebhook(noSocPayload, Utils.getHash(noSocPayload, WEBHOOK_SECRET))).isFalse();
+
+        verifyNoInteractions(subscriptionService);
+    }
+
+    @Test
+    @DisplayName("malformed JSON or missing required webhook fields returns false (HTTP 400) with no DB access")
+    void handleWebhook_malformedOrMissingFields_rejectedSafely() throws Exception {
+        String malformed = "{not-json";
+        assertThat(webhookService.handleWebhook(malformed, Utils.getHash(malformed, WEBHOOK_SECRET))).isFalse();
+
+        String missingEntity = "{\"event\":\"payment.captured\",\"payload\":{}}";
+        assertThat(webhookService.handleWebhook(missingEntity, Utils.getHash(missingEntity, WEBHOOK_SECRET))).isFalse();
+
+        String missingAmount = createPayload("payment.captured", "order_noamt", "pay_1", null, "INR", "captured", null);
+        assertThat(webhookService.handleWebhook(missingAmount, Utils.getHash(missingAmount, WEBHOOK_SECRET))).isFalse();
+
+        verifyNoInteractions(subscriptionRepository);
+        verifyNoInteractions(subscriptionService);
     }
 }

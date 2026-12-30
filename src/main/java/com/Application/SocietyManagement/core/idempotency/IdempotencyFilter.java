@@ -9,9 +9,12 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.lang.NonNull;
+import org.springframework.security.authentication.AnonymousAuthenticationToken;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Component;
@@ -27,12 +30,15 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 /**
- * Filter that intercepts mutating HTTP requests bearing an Idempotency-Key header.
+ * Filter that intercepts mutating HTTP requests bearing an Idempotency-Key
+ * header.
  * Prevents duplicate processing, detects payload tampering (HTTP 422),
- * blocks concurrent duplicate execution (HTTP 409), and replays cached responses.
+ * blocks concurrent duplicate execution (HTTP 409), and replays cached
+ * responses.
  */
 @Slf4j
 @Component
@@ -50,24 +56,44 @@ public class IdempotencyFilter extends OncePerRequestFilter {
     private final RequestMappingHandlerMapping handlerMapping;
     private final ObjectMapper objectMapper;
 
+    @Value("${app.idempotency.max-request-body-size:1048576}")
+    private int maxRequestBodySize = CachedBodyHttpServletRequest.DEFAULT_MAX_BODY_SIZE;
+
     @Autowired
     public IdempotencyFilter(
             IdempotencyService idempotencyService,
-            @Autowired(required = false) RequestMappingHandlerMapping handlerMapping,
-            @Autowired(required = false) ObjectMapper objectMapper) {
-        this.idempotencyService = idempotencyService;
-        this.handlerMapping = handlerMapping;
-        this.objectMapper = objectMapper != null ? objectMapper : new ObjectMapper();
+            @Qualifier("requestMappingHandlerMapping") RequestMappingHandlerMapping handlerMapping,
+            ObjectMapper objectMapper) {
+        this.idempotencyService = Objects.requireNonNull(idempotencyService, "idempotencyService must not be null");
+        this.handlerMapping = Objects.requireNonNull(handlerMapping, "handlerMapping must not be null");
+        this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper must not be null");
+    }
+
+    void setMaxRequestBodySize(int maxRequestBodySize) {
+        if (maxRequestBodySize <= 0) {
+            log.warn("Invalid app.idempotency.max-request-body-size={} (must be > 0); defaulting to {}",
+                    maxRequestBodySize, CachedBodyHttpServletRequest.DEFAULT_MAX_BODY_SIZE);
+            this.maxRequestBodySize = CachedBodyHttpServletRequest.DEFAULT_MAX_BODY_SIZE;
+        } else {
+            this.maxRequestBodySize = maxRequestBodySize;
+        }
     }
 
     @Override
     protected void doFilterInternal(@NonNull HttpServletRequest request,
-                                    @NonNull HttpServletResponse response,
-                                    @NonNull FilterChain filterChain)
+            @NonNull HttpServletResponse response,
+            @NonNull FilterChain filterChain)
             throws ServletException, IOException {
 
         // Safe/read-only HTTP methods (GET, HEAD, OPTIONS) are naturally idempotent
         if (!MUTATING_METHODS.contains(request.getMethod().toUpperCase())) {
+            filterChain.doFilter(request, response);
+            return;
+        }
+
+        // Anonymous requests (e.g., public auth endpoints) must never consume the
+        // authenticated idempotency store or in-memory fallback capacity.
+        if (!isAuthenticatedRequest()) {
             filterChain.doFilter(request, response);
             return;
         }
@@ -89,25 +115,38 @@ public class IdempotencyFilter extends OncePerRequestFilter {
         idempotencyKey = idempotencyKey.trim();
         if (idempotencyKey.length() > MAX_KEY_LENGTH) {
             writeErrorResponse(response, HttpStatus.BAD_REQUEST.value(), "Bad Request",
-                    "Idempotency-Key exceeds maximum length of " + MAX_KEY_LENGTH + " characters.", request.getRequestURI());
+                    "Idempotency-Key exceeds maximum length of " + MAX_KEY_LENGTH + " characters.",
+                    request.getRequestURI());
             return;
         }
 
         // Avoid buffering full payloads for multipart file uploads
         String contentType = request.getContentType();
-        if (contentType != null && contentType.toLowerCase().startsWith(MediaType.MULTIPART_FORM_DATA_VALUE.toLowerCase())) {
+        if (contentType != null
+                && contentType.toLowerCase().startsWith(MediaType.MULTIPART_FORM_DATA_VALUE.toLowerCase())) {
             filterChain.doFilter(request, response);
             return;
         }
 
-        CachedBodyHttpServletRequest wrappedRequest = new CachedBodyHttpServletRequest(request);
+        int effectiveMaxBodySize = maxRequestBodySize > 0
+                ? maxRequestBodySize
+                : CachedBodyHttpServletRequest.DEFAULT_MAX_BODY_SIZE;
+        CachedBodyHttpServletRequest wrappedRequest;
+        try {
+            wrappedRequest = new CachedBodyHttpServletRequest(request, effectiveMaxBodySize);
+        } catch (CachedBodyHttpServletRequest.PayloadTooLargeException e) {
+            log.warn("component=idempotency operation=bufferRequestBody result=rejected_413 max_bytes={}",
+                    effectiveMaxBodySize);
+            writeErrorResponse(response, HttpStatus.PAYLOAD_TOO_LARGE.value(), "Payload Too Large",
+                    "Request body exceeds the maximum allowed size.", request.getRequestURI());
+            return;
+        }
         byte[] requestBody = wrappedRequest.getCachedBody();
         String requestHash = computeRequestHash(
                 wrappedRequest.getMethod(),
                 wrappedRequest.getRequestURI(),
                 wrappedRequest.getQueryString(),
-                requestBody
-        );
+                requestBody);
 
         long ttlSeconds = (idempotentAnnotation != null && idempotentAnnotation.ttlSeconds() > 0)
                 ? idempotentAnnotation.ttlSeconds()
@@ -118,23 +157,33 @@ public class IdempotencyFilter extends OncePerRequestFilter {
 
         if (claim.getType() == IdempotencyClaimResult.Type.PAYLOAD_MISMATCH) {
             writeErrorResponse(response, 422, "Unprocessable Entity",
-                    "Idempotency-Key was previously used with a different request payload or target.", wrappedRequest.getRequestURI());
+                    "Idempotency-Key was previously used with a different request payload or target.",
+                    wrappedRequest.getRequestURI());
+            return;
+        }
+
+        if (claim.getType() == IdempotencyClaimResult.Type.CAPACITY_EXHAUSTED) {
+            writeErrorResponse(response, HttpStatus.SERVICE_UNAVAILABLE.value(), "Service Unavailable",
+                    "Idempotency service is temporarily at capacity. Please retry shortly.",
+                    wrappedRequest.getRequestURI());
             return;
         }
 
         if (claim.getType() == IdempotencyClaimResult.Type.IN_PROGRESS_CONFLICT) {
             writeErrorResponse(response, HttpStatus.CONFLICT.value(), "Conflict",
-                    "A request with this Idempotency-Key is currently in progress. Please retry after the original request completes.", wrappedRequest.getRequestURI());
+                    "A request with this Idempotency-Key is currently in progress. Please retry after the original request completes.",
+                    wrappedRequest.getRequestURI());
             return;
         }
 
         if (claim.getType() == IdempotencyClaimResult.Type.COMPLETED_REPLAY) {
             IdempotencyRecord record = claim.getRecord();
-            replayCachedResponse(response, record, idempotencyKey);
+            replayCachedResponse(response, record, idempotencyKey, wrappedRequest.getRequestURI());
             return;
         }
 
         // Fresh request: execute downstream and cache the response
+        String ownerToken = claim.getOwnerToken();
         ContentCachingResponseWrapper wrappedResponse = new ContentCachingResponseWrapper(response);
         boolean executionSuccessful = false;
         try {
@@ -142,25 +191,34 @@ public class IdempotencyFilter extends OncePerRequestFilter {
             executionSuccessful = true;
         } finally {
             if (!executionSuccessful) {
-                // If an unexpected error or runtime exception occurs, release the key so retry is possible
-                idempotencyService.releaseKey(scopedKey);
+                // If an unexpected error or runtime exception occurs, release only if this claim still owns the key
+                idempotencyService.releaseKey(scopedKey, ownerToken);
             }
         }
 
         int statusCode = wrappedResponse.getStatus();
-        if (statusCode >= 500) {
-            // Transient 5xx server errors must not permanently cache failures
-            idempotencyService.releaseKey(scopedKey);
+        if (statusCode >= 500
+                || statusCode == HttpStatus.UNAUTHORIZED.value()
+                || statusCode == HttpStatus.FORBIDDEN.value()) {
+            // Do not cache transient 5xx failures or 401/403 authorization denials
+            idempotencyService.releaseKey(scopedKey, ownerToken);
         } else {
-            // Deterministic outcomes (2xx, 3xx, 4xx) are saved as completed
-            idempotencyService.complete(
+            // Deterministic outcomes (2xx, 3xx, 4xx) are saved as completed if this claim still owns the key.
+            // Preserve the committed business response on OWNERSHIP_MISMATCH or COMPLETION_UNCONFIRMED,
+            // and never release the claim when completion confirmation failed.
+            IdempotencyService.CompletionStatus completionStatus = idempotencyService.complete(
                     scopedKey,
                     requestHash,
+                    ownerToken,
                     statusCode,
                     wrappedResponse.getContentType(),
                     wrappedResponse.getContentAsByteArray(),
-                    ttlSeconds
-            );
+                    ttlSeconds);
+            if (completionStatus == IdempotencyService.CompletionStatus.OWNERSHIP_MISMATCH) {
+                log.warn("component=idempotency operation=complete result=ownership_mismatch");
+            } else if (completionStatus == IdempotencyService.CompletionStatus.COMPLETION_UNCONFIRMED) {
+                log.warn("component=idempotency operation=complete result=returning_original_response_without_redis_confirmation");
+            }
         }
 
         wrappedResponse.setHeader(REPLAYED_HEADER, "false");
@@ -168,7 +226,14 @@ public class IdempotencyFilter extends OncePerRequestFilter {
         wrappedResponse.copyBodyToResponse();
     }
 
-    private void replayCachedResponse(HttpServletResponse response, IdempotencyRecord record, String idempotencyKey) throws IOException {
+    private void replayCachedResponse(HttpServletResponse response, IdempotencyRecord record, String idempotencyKey,
+            String path) throws IOException {
+        if (record.isResponseBodyOmitted()) {
+            writeErrorResponse(response, HttpStatus.CONFLICT.value(), "Conflict",
+                    "Original request already completed, but its response body exceeded fallback cache limits and cannot be replayed.",
+                    path);
+            return;
+        }
         response.setStatus(record.getStatusCode());
         if (record.getContentType() != null && !record.getContentType().isBlank()) {
             response.setContentType(record.getContentType());
@@ -179,6 +244,14 @@ public class IdempotencyFilter extends OncePerRequestFilter {
             response.getOutputStream().write(record.getResponseBody());
         }
         response.flushBuffer();
+    }
+
+    private boolean isAuthenticatedRequest() {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        return auth != null
+                && auth.isAuthenticated()
+                && !(auth instanceof AnonymousAuthenticationToken)
+                && !"anonymousUser".equals(auth.getPrincipal());
     }
 
     private String extractKey(HttpServletRequest request) {
@@ -206,7 +279,8 @@ public class IdempotencyFilter extends OncePerRequestFilter {
             }
         }
 
-        return "idempotency:" + societyId + ":" + principalId + ":" + request.getMethod().toUpperCase() + ":" + request.getRequestURI() + ":" + key;
+        return "idempotency:" + societyId + ":" + principalId + ":" + request.getMethod().toUpperCase() + ":"
+                + request.getRequestURI() + ":" + key;
     }
 
     private String computeRequestHash(String method, String uri, String queryString, byte[] body) {
@@ -235,9 +309,6 @@ public class IdempotencyFilter extends OncePerRequestFilter {
     }
 
     private Idempotent resolveIdempotentAnnotation(HttpServletRequest request) {
-        if (handlerMapping == null) {
-            return null;
-        }
         try {
             HandlerExecutionChain chain = handlerMapping.getHandler(request);
             if (chain != null && chain.getHandler() instanceof HandlerMethod handlerMethod) {
@@ -253,17 +324,17 @@ public class IdempotencyFilter extends OncePerRequestFilter {
         return null;
     }
 
-    private void writeErrorResponse(HttpServletResponse response, int status, String error, String message, String path) throws IOException {
+    private void writeErrorResponse(HttpServletResponse response, int status, String error, String message, String path)
+            throws IOException {
         response.setStatus(status);
+        response.setCharacterEncoding(StandardCharsets.UTF_8.name());
         response.setContentType(MediaType.APPLICATION_JSON_VALUE);
         Map<String, Object> body = Map.of(
                 "timestamp", Instant.now().toString(),
                 "status", status,
                 "error", error,
                 "message", message,
-                "path", path
-        );
+                "path", path);
         objectMapper.writeValue(response.getOutputStream(), body);
     }
 }
-
