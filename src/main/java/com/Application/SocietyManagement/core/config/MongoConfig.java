@@ -1,5 +1,9 @@
 package com.Application.SocietyManagement.core.config;
 
+import lombok.extern.slf4j.Slf4j;
+import org.bson.Document;
+import org.springframework.boot.actuate.health.Health;
+import org.springframework.boot.actuate.health.HealthIndicator;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.autoconfigure.mongo.MongoClientSettingsBuilderCustomizer;
 import org.springframework.context.annotation.Bean;
@@ -12,6 +16,7 @@ import org.springframework.data.mongodb.core.convert.MongoCustomConversions;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
+@Slf4j
 @Configuration
 @EnableMongoAuditing
 public class MongoConfig {
@@ -42,6 +47,9 @@ public class MongoConfig {
                         .maxWaitTime(maxWaitTimeMs, TimeUnit.MILLISECONDS)
                         .maxConnectionIdleTime(maxIdleTimeMs, TimeUnit.MILLISECONDS)
             );
+            builder.applyToClusterSettings(cluster ->
+                    cluster.serverSelectionTimeout(5000, TimeUnit.MILLISECONDS)
+            );
             builder.applyToSocketSettings(socket ->
                     socket.connectTimeout(5000, TimeUnit.MILLISECONDS)
                           .readTimeout(10000, TimeUnit.MILLISECONDS)
@@ -53,6 +61,42 @@ public class MongoConfig {
     @ConditionalOnProperty(name = "spring.data.mongodb.transactions.enabled", havingValue = "true", matchIfMissing = false)
     public MongoTransactionManager transactionManager(MongoDatabaseFactory dbFactory) {
         return new MongoTransactionManager(dbFactory);
+    }
+
+    /**
+     * Dedicated MongoDB health indicator that checks real connectivity via { hello: 1 }
+     * without routing through the tenant-restricted MultiTenantMongoTemplate bean.
+     * Bean name "mongoHealthIndicator" causes Spring Boot's
+     * MongoHealthContributorAutoConfiguration to back off cleanly while keeping
+     * MultiTenantMongoTemplate.executeCommand restrictions intact.
+     */
+    @Bean("mongoHealthIndicator")
+    @ConditionalOnProperty(name = "management.health.mongo.enabled", havingValue = "true", matchIfMissing = true)
+    public HealthIndicator mongoHealthIndicator(MongoDatabaseFactory dbFactory) {
+        return () -> checkMongoHealth(dbFactory);
+    }
+
+    private Health checkMongoHealth(MongoDatabaseFactory dbFactory) {
+        try {
+            Document result = dbFactory.getMongoDatabase().runCommand(new Document("hello", 1));
+            if (result == null) {
+                return Health.down()
+                        .withDetail("error", "MongoDB hello command returned null")
+                        .build();
+            }
+            Object ok = result.get("ok");
+            if (!(ok instanceof Number okNum) || !Double.isFinite(okNum.doubleValue()) || okNum.doubleValue() != 1.0) {
+                return Health.down()
+                        .withDetail("error", "MongoDB hello command returned ok=" + ok)
+                        .build();
+            }
+            return Health.up()
+                    .withDetail("maxWireVersion", result.getInteger("maxWireVersion"))
+                    .build();
+        } catch (Exception ex) {
+            log.warn("MongoDB health check failed: {}", ex.getClass().getSimpleName());
+            return Health.down(ex).build();
+        }
     }
 
     @Bean
