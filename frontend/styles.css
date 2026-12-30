@@ -3443,7 +3443,7 @@ body {
 /* -- Plan & Billing -- */
 .plan-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(260px, 420px));
   gap: 16px;
 }
 

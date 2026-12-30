@@ -2200,13 +2200,40 @@
      9. SAAS SURFACES: PROFILE & SECURITY, PLAN & BILLING, USER MANAGEMENT
      ========================================================================= */
 
-  const PLAN_CATALOG = [
-    { key: 'TRIAL', name: 'Trial', price: 'Free', period: 'during the trial window', capacity: 'Full access while you evaluate Samaaj', selfServe: false },
-    { key: 'BASIC', name: 'Basic', price: '₹999', period: 'per month', capacity: 'Up to 50 flats', selfServe: true },
-    { key: 'GROWTH', name: 'Growth', price: '₹2,499', period: 'per month', capacity: 'Up to 200 flats', selfServe: true },
-    { key: 'SCALE', name: 'Scale', price: '₹4,999', period: 'per month', capacity: 'Up to 500 flats', selfServe: true },
-    { key: 'ENTERPRISE', name: 'Enterprise', price: 'Custom', period: '', capacity: 'Unlimited flats with a dedicated account manager', selfServe: false }
-  ];
+  const SUBSCRIPTION_PLAN = {
+    key: 'STANDARD',
+    name: 'Standard Plan',
+    price: '₹4,999',
+    period: '/ 28 days',
+    capacity: 'Full CivicLink / Samaaj access for your society for 28 days.'
+  };
+
+  let billingCheckoutInFlight = false;
+  let billingCheckoutLabel = '';
+  let pendingOrderAttempt = null; // { key, societyId } — reused only for retrying the same logical create-order
+
+  function newIdempotencyKey(prefix) {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return prefix + '-' + crypto.randomUUID();
+    }
+    return prefix + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
+  }
+
+  function getOrCreateOrderIdempotencyKey() {
+    const societyId = Session.societyId || state.society.id || '';
+    if (pendingOrderAttempt && pendingOrderAttempt.societyId === societyId) {
+      return pendingOrderAttempt.key;
+    }
+    const key = newIdempotencyKey('sub-order');
+    pendingOrderAttempt = { key: key, societyId: societyId };
+    return key;
+  }
+
+  function setBillingCheckoutInFlight(inFlight, label) {
+    billingCheckoutInFlight = Boolean(inFlight);
+    billingCheckoutLabel = billingCheckoutInFlight ? (label || 'Processing...') : '';
+    renderPlanGrid();
+  }
 
   /* -------------------------------------------------------------------------
      PROFILE & SECURITY
@@ -2312,7 +2339,7 @@
     setText('billingStatus', Data.titleCase(state.society.subscriptionStatus) || '—');
 
     const isTrial = state.society.subscriptionStatus === 'TRIAL';
-    setText('billingExpiryLabel', isTrial ? 'Trial ends on' : 'Renews on');
+    setText('billingExpiryLabel', isTrial ? 'Trial ends on' : 'Expires on');
 
     const expiry = isTrial ? state.society.trialEndsAt : state.society.subscriptionEndsAt;
     setText('billingExpiry', expiry ? Data.formatDate(expiry) : '—');
@@ -2321,26 +2348,28 @@
   function renderPlanGrid() {
     const grid = document.getElementById('planGrid');
     if (!grid) return;
-    const current = state.society.plan;
+    const isActiveStandard =
+      state.society.plan === SUBSCRIPTION_PLAN.key &&
+      state.society.subscriptionStatus === 'ACTIVE';
+    const idleLabel = isActiveStandard
+      ? 'Renew for 28 days'
+      : 'Subscribe — ' + SUBSCRIPTION_PLAN.price;
+    const label = billingCheckoutInFlight
+      ? (billingCheckoutLabel || 'Processing...')
+      : idleLabel;
 
-    grid.innerHTML = PLAN_CATALOG.map(function (plan) {
-      const isCurrent = plan.key === current;
-      const label = isCurrent
-        ? 'Current plan'
-        : (plan.selfServe ? 'Switch to ' + plan.name : 'Contact sales');
-      return `
-        <div class="plan-card ${isCurrent ? 'current' : ''}">
-          <div class="plan-card-head">
-            <h4>${escape(plan.name)}</h4>
-            <span class="plan-price">${escape(plan.price)} ${plan.period ? `<small>${escape(plan.period)}</small>` : ''}</span>
-          </div>
-          <p class="plan-capacity">${escape(plan.capacity)}</p>
-          <button type="button" class="${isCurrent ? 'btn-cancel' : 'btn-primary-action'}" ${isCurrent || !plan.selfServe ? 'disabled' : ''} onclick="handleChangePlan('${plan.key}')">
-            ${escape(label)}
-          </button>
+    grid.innerHTML = `
+      <div class="plan-card ${isActiveStandard ? 'current' : ''}">
+        <div class="plan-card-head">
+          <h4>${escape(SUBSCRIPTION_PLAN.name)}</h4>
+          <span class="plan-price">${escape(SUBSCRIPTION_PLAN.price)} <small>${escape(SUBSCRIPTION_PLAN.period)}</small></span>
         </div>
-      `;
-    }).join('');
+        <p class="plan-capacity">${escape(SUBSCRIPTION_PLAN.capacity)}</p>
+        <button type="button" id="subscribePlanBtn" class="btn-primary-action" ${billingCheckoutInFlight ? 'disabled aria-busy="true"' : ''} onclick="handleSubscribePlan()">
+          ${escape(label)}
+        </button>
+      </div>
+    `;
   }
 
   window.refreshBilling = async function () {
@@ -2357,23 +2386,22 @@
         renderPlanGrid();
       }
     } catch (err) {
-      showErrorToast(err, 'Could not refresh the subscription: ');
+      showErrorToast(err, 'Could not refresh the subscription');
     }
   };
 
-  window.handleChangePlan = function (plan) {
-    const entry = PLAN_CATALOG.find(function (p) { return p.key === plan; });
-    if (!entry) return;
-    if (!entry.selfServe) {
-      showFloatingToast(entry.key === 'ENTERPRISE'
-        ? 'Enterprise plans are sold by our team. Contact support to upgrade.'
-        : 'The trial plan is assigned automatically when your society is approved.');
-      return;
-    }
+  window.handleSubscribePlan = function () {
+    if (billingCheckoutInFlight) return;
+    const isActiveStandard =
+      state.society.plan === SUBSCRIPTION_PLAN.key &&
+      state.society.subscriptionStatus === 'ACTIVE';
+    const prompt = isActiveStandard
+      ? 'Renew your society subscription for ' + SUBSCRIPTION_PLAN.price + ' ' + SUBSCRIPTION_PLAN.period + '?'
+      : 'Subscribe your society for ' + SUBSCRIPTION_PLAN.price + ' ' + SUBSCRIPTION_PLAN.period + '?';
 
     confirmAction(
-      'Move your society to the ' + entry.name + ' plan (' + entry.price + ' ' + entry.period + ')?',
-      function () { startPlanCheckout(plan); },
+      prompt,
+      function () { startPlanCheckout(); },
       { confirmLabel: 'Continue to payment' }
     );
   };
@@ -2395,57 +2423,98 @@
     return razorpayScriptPromise;
   }
 
-  async function startPlanCheckout(plan) {
+  async function startPlanCheckout() {
+    if (billingCheckoutInFlight) return;
+    setBillingCheckoutInFlight(true, 'Creating order...');
+
+    const orderKey = getOrCreateOrderIdempotencyKey();
     let order;
     try {
-      order = await Api.post('/subscriptions/create-order', { plan: plan });
+      order = await Api.post(
+        '/subscriptions/create-order',
+        { plan: SUBSCRIPTION_PLAN.key },
+        { headers: { 'Idempotency-Key': orderKey } }
+      );
     } catch (err) {
-      showErrorToast(err, 'Could not create the payment order: ');
+      const status = err && typeof err.status === 'number' ? err.status : 0;
+      if (status !== 0 && status !== 409 && status < 500) {
+        pendingOrderAttempt = null;
+      }
+      setBillingCheckoutInFlight(false);
+      showErrorToast(err, 'Could not create the payment order');
       return;
     }
 
     if (!order || !order.razorpayOrderId || !order.keyId) {
+      pendingOrderAttempt = null;
+      setBillingCheckoutInFlight(false);
       showFloatingToast('The server did not return a usable payment order.');
       return;
     }
 
     const loaded = await loadRazorpayCheckout();
     if (!loaded) {
+      // Preserve pendingOrderAttempt so retrying after a transient script-load failure
+      // replays the already-created order instead of creating a duplicate pending order.
+      setBillingCheckoutInFlight(false);
       showFloatingToast('The Razorpay checkout could not be loaded. Check your network and try again.');
       return;
     }
 
-    const checkout = new window.Razorpay({
-      key: order.keyId,
-      amount: order.amount,
-      currency: order.currency || 'INR',
-      order_id: order.razorpayOrderId,
-      name: 'Samaaj',
-      description: 'Samaaj subscription - ' + plan,
-      theme: { color: '#966340' },
-      handler: function (response) {
-        verifyPlanPayment(response, plan);
-      },
-      modal: {
-        ondismiss: function () {
-          showFloatingToast('Payment was cancelled.');
+    let paymentHandlerInvoked = false;
+    try {
+      const checkout = new window.Razorpay({
+        key: order.keyId,
+        amount: order.amount,
+        currency: order.currency || 'INR',
+        order_id: order.razorpayOrderId,
+        name: 'Samaaj',
+        description: 'Samaaj subscription - ' + SUBSCRIPTION_PLAN.price + ' ' + SUBSCRIPTION_PLAN.period,
+        theme: { color: '#966340' },
+        handler: function (response) {
+          paymentHandlerInvoked = true;
+          pendingOrderAttempt = null;
+          verifyPlanPayment(response);
+        },
+        modal: {
+          ondismiss: function () {
+            if (paymentHandlerInvoked) return;
+            pendingOrderAttempt = null;
+            setBillingCheckoutInFlight(false);
+            showFloatingToast('Payment was cancelled.');
+          }
         }
-      }
-    });
-    checkout.open();
+      });
+      setBillingCheckoutInFlight(true, 'Checkout open...');
+      checkout.open();
+    } catch (err) {
+      pendingOrderAttempt = null;
+      setBillingCheckoutInFlight(false);
+      showErrorToast(err, 'Could not open Razorpay checkout');
+    }
   }
 
-  async function verifyPlanPayment(response, plan) {
+  async function verifyPlanPayment(response) {
+    setBillingCheckoutInFlight(true, 'Verifying payment...');
+    const verifyKey = response && response.razorpay_order_id && response.razorpay_payment_id
+      ? 'sub-verify-' + response.razorpay_order_id + '-' + response.razorpay_payment_id
+      : newIdempotencyKey('sub-verify');
     try {
-      await Api.post('/subscriptions/verify-payment', {
-        razorpayOrderId: response.razorpay_order_id,
-        razorpayPaymentId: response.razorpay_payment_id,
-        razorpaySignature: response.razorpay_signature
-      });
-      showFloatingToast('Payment verified. The ' + Data.titleCase(plan) + ' plan is active.');
+      await Api.post(
+        '/subscriptions/verify-payment',
+        {
+          razorpayOrderId: response.razorpay_order_id,
+          razorpayPaymentId: response.razorpay_payment_id,
+          razorpaySignature: response.razorpay_signature
+        },
+        { headers: { 'Idempotency-Key': verifyKey } }
+      );
+      showFloatingToast('Payment verified. Your 28-day subscription is active.');
       await window.refreshBilling();
     } catch (err) {
-      showErrorToast(err, 'Payment verification failed: ');
+      showErrorToast(err, 'Payment verification failed');
+    } finally {
+      setBillingCheckoutInFlight(false);
     }
   }
 
