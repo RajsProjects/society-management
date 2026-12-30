@@ -32,6 +32,7 @@ class ProductionSecurityValidatorContextTest {
         props.put("security.pepper", "9f8e7d6c5b4a3210123456789abcdef0");
         props.put("platform.admin.password", "SuperSecureP@ssw0rd2026!");
         props.put("platform.admin.email", "ops@civiclink.in");
+        props.put("razorpay.mode", "live");
         props.put("razorpay.key-id", "rzp_live_abc123xyz456");
         props.put("razorpay.key-secret", "secret_live_key_98765");
         props.put("razorpay.webhook-secret", "whsec_live_token_4321");
@@ -39,7 +40,7 @@ class ProductionSecurityValidatorContextTest {
     }
 
     @Test
-    @DisplayName("Prod profile with lazy-initialization=true eagerly instantiates validator and succeeds with valid secrets")
+    @DisplayName("Prod profile with lazy-initialization=true eagerly instantiates validator and succeeds with valid live secrets")
     void prodProfile_withLazyInitTrue_executesValidatorAndStartsWithValidSecrets() {
         try (ConfigurableApplicationContext ctx = new SpringApplicationBuilder(ValidatorOnlyConfig.class)
                 .web(WebApplicationType.NONE)
@@ -54,6 +55,62 @@ class ProductionSecurityValidatorContextTest {
     }
 
     @Test
+    @DisplayName("Prod profile with RAZORPAY_MODE=test and valid rzp_test_ credentials starts cleanly")
+    void prodProfile_withExplicitTestMode_startsWithTestCredentials() {
+        Map<String, Object> props = validProdProperties();
+        props.put("razorpay.mode", "test");
+        props.put("razorpay.key-id", "rzp_test_beta123xyz456");
+        props.put("razorpay.key-secret", "secret_test_key_98765");
+        props.put("razorpay.webhook-secret", "whsec_test_token_4321");
+
+        try (ConfigurableApplicationContext ctx = new SpringApplicationBuilder(ValidatorOnlyConfig.class)
+                .web(WebApplicationType.NONE)
+                .profiles("prod")
+                .properties(props)
+                .run()) {
+            assertThat(ctx.getBean(ProductionSecurityValidator.class)).isNotNull();
+        }
+    }
+
+    @Test
+    @DisplayName("Prod profile rejects mismatched mode/key and missing/invalid RAZORPAY_MODE without leaking secrets")
+    void prodProfile_withInvalidModeOrMismatch_failsStartupWithoutLeakingSecrets() {
+        String testKey = "rzp_test_sentinel999";
+        String liveKey = "rzp_live_sentinel999";
+
+        Map<String, Object> testModeLiveKey = validProdProperties();
+        testModeLiveKey.put("razorpay.mode", "test");
+        testModeLiveKey.put("razorpay.key-id", liveKey);
+        assertThatThrownBy(() -> new SpringApplicationBuilder(ValidatorOnlyConfig.class)
+                .web(WebApplicationType.NONE).profiles("prod").properties(testModeLiveKey).run())
+                .isInstanceOf(BeanCreationException.class)
+                .hasRootCauseInstanceOf(IllegalStateException.class)
+                .rootCause()
+                .hasMessageContaining("Production startup aborted due to 1")
+                .hasMessageNotContaining(liveKey);
+
+        Map<String, Object> liveModeTestKey = validProdProperties();
+        liveModeTestKey.put("razorpay.mode", "live");
+        liveModeTestKey.put("razorpay.key-id", testKey);
+        assertThatThrownBy(() -> new SpringApplicationBuilder(ValidatorOnlyConfig.class)
+                .web(WebApplicationType.NONE).profiles("prod").properties(liveModeTestKey).run())
+                .isInstanceOf(BeanCreationException.class)
+                .hasRootCauseInstanceOf(IllegalStateException.class)
+                .rootCause()
+                .hasMessageContaining("Production startup aborted due to 1")
+                .hasMessageNotContaining(testKey);
+
+        Map<String, Object> missingMode = validProdProperties();
+        missingMode.remove("razorpay.mode");
+        assertThatThrownBy(() -> new SpringApplicationBuilder(ValidatorOnlyConfig.class)
+                .web(WebApplicationType.NONE).profiles("prod").properties(missingMode).run())
+                .isInstanceOf(BeanCreationException.class)
+                .hasRootCauseInstanceOf(IllegalStateException.class)
+                .rootCause()
+                .hasMessageContaining("Production startup aborted due to 1");
+    }
+
+    @Test
     @DisplayName("Prod profile with lazy-initialization=true fails startup when required secrets are missing")
     void prodProfile_withLazyInitTrue_missingSecretsFailStartup() {
         Map<String, Object> props = validProdProperties();
@@ -61,6 +118,7 @@ class ProductionSecurityValidatorContextTest {
         props.put("security.pepper", "");
         props.put("platform.admin.password", "");
         props.put("platform.admin.email", "");
+        props.put("razorpay.mode", "");
         props.put("razorpay.key-id", "");
         props.put("razorpay.key-secret", "");
         props.put("razorpay.webhook-secret", "");
@@ -73,7 +131,7 @@ class ProductionSecurityValidatorContextTest {
                 .isInstanceOf(BeanCreationException.class)
                 .hasRootCauseInstanceOf(IllegalStateException.class)
                 .rootCause()
-                .hasMessageContaining("Production startup aborted due to 7");
+                .hasMessageContaining("Production startup aborted due to 8");
     }
 
     @Test
@@ -91,6 +149,7 @@ class ProductionSecurityValidatorContextTest {
         props.put("security.pepper", sentinelPepper);
         props.put("platform.admin.password", sentinelAdminPw);
         props.put("platform.admin.email", "admin@civiclink.local");
+        props.put("razorpay.mode", "live");
         props.put("razorpay.key-id", sentinelRzpKey);
         props.put("razorpay.key-secret", sentinelRzpSecret);
         props.put("razorpay.webhook-secret", sentinelWebhook);

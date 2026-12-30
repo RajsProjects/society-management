@@ -374,6 +374,28 @@ class SubscriptionServiceTest {
                     .hasMessageContaining("invalid amount");
             verify(societyRepository, never()).save(any());
         }
+
+        @Test
+        @DisplayName("rejects payment signature signed with a different Razorpay secret (e.g. live vs test mismatch)")
+        void verifyPayment_signatureFromDifferentSecret_rejected() throws Exception {
+            String orderId = "order_test_999";
+            String paymentId = "pay_wrong_secret";
+            String wrongSecretSignature = Utils.getHash(orderId + "|" + paymentId, "different_live_secret");
+
+            VerifyPaymentRequest req = new VerifyPaymentRequest();
+            req.setRazorpayOrderId(orderId);
+            req.setRazorpayPaymentId(paymentId);
+            req.setRazorpaySignature(wrongSecretSignature);
+
+            when(subscriptionRepository.findByRazorpayOrderIdAndSocietyId(orderId, SOCIETY_ID))
+                    .thenReturn(Optional.of(subscription));
+
+            assertThatThrownBy(() -> subscriptionService.verifyPayment(req))
+                    .isInstanceOf(ResponseStatusException.class)
+                    .satisfies(e -> assertThat(((ResponseStatusException) e).getStatusCode())
+                            .isEqualTo(HttpStatus.BAD_REQUEST));
+            verify(societyRepository, never()).save(any());
+        }
     }
 
     @Nested

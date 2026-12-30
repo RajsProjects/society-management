@@ -18,6 +18,8 @@ services:
         sync: false
       - key: PLATFORM_ADMIN_PASSWORD
         sync: false
+      - key: RAZORPAY_MODE
+        sync: false
       - key: RAZORPAY_KEY_ID
         sync: false
       - key: RAZORPAY_KEY_SECRET

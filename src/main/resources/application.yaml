@@ -137,6 +137,7 @@ aws:
     presigned-url-expiry: 3600
 
 razorpay:
+  mode: ${RAZORPAY_MODE:}
   key-id: ${RAZORPAY_KEY_ID:rzp_test_dummy}
   key-secret: ${RAZORPAY_KEY_SECRET:dummy}
   webhook-secret: ${RAZORPAY_WEBHOOK_SECRET:dummy}

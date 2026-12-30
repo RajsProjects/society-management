@@ -101,6 +101,7 @@ aws:
 
 # Razorpay
 razorpay:
+  mode: ${RAZORPAY_MODE}
   key-id: ${RAZORPAY_KEY_ID}
   key-secret: ${RAZORPAY_KEY_SECRET}
   webhook-secret: ${RAZORPAY_WEBHOOK_SECRET}
