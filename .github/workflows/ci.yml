@@ -84,6 +84,7 @@ jobs:
           checks = [
               ("target/surefire-reports/TEST-com.Application.SocietyManagement.core.idempotency.IdempotencyRedisLuaIntegrationTest.xml", 11),
               ("target/surefire-reports/TEST-com.Application.SocietyManagement.subscription.service.SubscriptionTransactionIntegrationTest.xml", 12),
+              ("target/surefire-reports/TEST-com.Application.SocietyManagement.subscription.service.UnresolvedPaymentMongoIntegrationTest.xml", 13),
           ]
           failed = False
           for path, min_tests in checks:

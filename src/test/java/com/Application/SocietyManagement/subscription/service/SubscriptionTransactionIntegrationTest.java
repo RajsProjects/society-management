@@ -11,7 +11,9 @@ import com.Application.SocietyManagement.society.repository.SocietyRepository;
 import com.Application.SocietyManagement.subscription.config.PlanPricingConfig;
 import com.Application.SocietyManagement.subscription.dto.VerifyPaymentRequest;
 import com.Application.SocietyManagement.subscription.entity.Subscription;
+import com.Application.SocietyManagement.subscription.entity.UnresolvedPayment;
 import com.Application.SocietyManagement.subscription.repository.SubscriptionRepository;
+import com.Application.SocietyManagement.subscription.repository.UnresolvedPaymentRepository;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.razorpay.RazorpayClient;
@@ -71,6 +73,7 @@ class SubscriptionTransactionIntegrationTest {
     private static MultiTenantMongoTemplate mongoTemplate;
     private static MongoTransactionManager transactionManager;
     private static SubscriptionRepository subscriptionRepository;
+    private static UnresolvedPaymentRepository unresolvedPaymentRepository;
     private static SocietyRepository societyRepository;
     private static String dbName;
 
@@ -93,7 +96,7 @@ class SubscriptionTransactionIntegrationTest {
                 new org.springframework.data.mongodb.core.convert.MongoCustomConversions(List.of());
         MongoMappingContext mappingContext = new MongoMappingContext();
         mappingContext.setSimpleTypeHolder(conversions.getSimpleTypeHolder());
-        mappingContext.setInitialEntitySet(java.util.Set.of(Subscription.class, Society.class));
+        mappingContext.setInitialEntitySet(java.util.Set.of(Subscription.class, UnresolvedPayment.class, Society.class));
         mappingContext.afterPropertiesSet();
 
         MappingMongoConverter converter = new MappingMongoConverter(new DefaultDbRefResolver(dbFactory), mappingContext);
@@ -109,9 +112,12 @@ class SubscriptionTransactionIntegrationTest {
         MongoPersistentEntityIndexResolver resolver = new MongoPersistentEntityIndexResolver(mappingContext);
         resolver.resolveIndexFor(Subscription.class)
                 .forEach(idx -> indexTemplate.indexOps(Subscription.class).createIndex(idx));
+        resolver.resolveIndexFor(UnresolvedPayment.class)
+                .forEach(idx -> indexTemplate.indexOps(UnresolvedPayment.class).createIndex(idx));
 
         MongoRepositoryFactory repoFactory = new MongoRepositoryFactory(mongoTemplate);
         subscriptionRepository = repoFactory.getRepository(SubscriptionRepository.class);
+        unresolvedPaymentRepository = repoFactory.getRepository(UnresolvedPaymentRepository.class);
         societyRepository = repoFactory.getRepository(SocietyRepository.class);
     }
 
@@ -136,6 +142,7 @@ class SubscriptionTransactionIntegrationTest {
     void setUp() {
         TenantContext.runAsSystem(() -> {
             subscriptionRepository.deleteAll();
+            unresolvedPaymentRepository.deleteAll();
             societyRepository.deleteAll();
         });
 
@@ -147,7 +154,7 @@ class SubscriptionTransactionIntegrationTest {
         ReflectionTestUtils.setField(subscriptionService, "keySecret", KEY_SECRET);
         ReflectionTestUtils.setField(subscriptionService, "webhookSecret", WEBHOOK_SECRET);
 
-        webhookService = new WebhookService(subscriptionRepository, subscriptionService);
+        webhookService = new WebhookService(subscriptionRepository, subscriptionService, unresolvedPaymentRepository);
         ReflectionTestUtils.setField(webhookService, "webhookSecret", WEBHOOK_SECRET);
     }
 

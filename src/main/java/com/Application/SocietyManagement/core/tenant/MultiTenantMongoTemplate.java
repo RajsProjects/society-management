@@ -445,6 +445,11 @@ public class MultiTenantMongoTemplate extends MongoTemplate {
     // ── READ INTERCEPTION ──
 
     @Override
+    public <T> List<T> findAll(Class<T> entityClass, String collectionName) {
+        return find(new Query(), entityClass, collectionName);
+    }
+
+    @Override
     public <T> List<T> find(Query query, Class<T> entityClass, String collectionName) {
         applyTenantFilter(query, entityClass, collectionName);
         return withInternalExecution(() -> super.find(query, entityClass, collectionName));
@@ -541,6 +546,21 @@ public class MultiTenantMongoTemplate extends MongoTemplate {
     public long count(Query query, Class<?> entityClass, String collectionName) {
         applyTenantFilter(query, entityClass, collectionName);
         return withInternalExecution(() -> super.count(query, entityClass, collectionName));
+    }
+
+    @Override
+    public long exactCount(Query query, Class<?> entityClass, String collectionName) {
+        Query effectiveQuery = query != null ? query : new Query();
+        applyTenantFilter(effectiveQuery, entityClass, collectionName);
+        return withInternalExecution(() -> super.exactCount(effectiveQuery, entityClass, collectionName));
+    }
+
+    @Override
+    public long estimatedCount(String collectionName) {
+        if (isSystemOnlyCollection(null, collectionName) || isTenantScoped(null, collectionName)) {
+            requirePrivilegedScope("estimatedCount('" + collectionName + "')");
+        }
+        return withInternalExecution(() -> super.estimatedCount(collectionName));
     }
 
     @Override
@@ -781,6 +801,10 @@ public class MultiTenantMongoTemplate extends MongoTemplate {
      * otherwise.
      */
     private String resolveRequiredTenantId(Class<?> entityClass, String collectionName, String operation) {
+        if (isSystemOnlyCollection(entityClass, collectionName)) {
+            requirePrivilegedScope(operation + " on '" + collectionName + "'");
+            return null;
+        }
         if (!isTenantScoped(entityClass, collectionName)) {
             return null;
         }
@@ -1116,6 +1140,14 @@ public class MultiTenantMongoTemplate extends MongoTemplate {
                 }
             }
         }
+    }
+
+    private boolean isSystemOnlyCollection(Class<?> entityClass, String collectionName) {
+        if (entityClass != null
+                && com.Application.SocietyManagement.subscription.entity.UnresolvedPayment.class.isAssignableFrom(entityClass)) {
+            return true;
+        }
+        return "unresolved_payments".equalsIgnoreCase(collectionName);
     }
 
     private boolean isTenantScoped(Class<?> entityClass, String collectionName) {
