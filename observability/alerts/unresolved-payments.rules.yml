@@ -1,0 +1,75 @@
+# Prometheus Alert Rules for Unresolved Razorpay Payments & Reconciliation
+#
+# Wired into observability/prometheus.yml via rule_files and mounted read-only in
+# docker-compose.yml and docker-compose.prod.yml. Note: Alertmanager notification
+# delivery is NOT configured in this repository.
+#
+# Emitted Micrometer counter names:
+#   - payment.unresolved.persist_failed       -> payment_unresolved_persist_failed_total
+#   - payment.unresolved.conflict             -> payment_unresolved_conflict_total
+#   - payment.unresolved.manual_review        -> payment_unresolved_manual_review_total{reason=...}
+#   - payment.unresolved.retry_exhausted      -> payment_unresolved_retry_exhausted_total{reason=...}
+#   - payment.unresolved.lease_lost           -> payment_unresolved_lease_lost_total{transition=...}
+
+groups:
+  - name: razorpay-payment-recovery
+    rules:
+      - alert: UnresolvedPaymentPersistFailure
+        expr: increase(payment_unresolved_persist_failed_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+          component: payments
+        annotations:
+          summary: "Failed to durably persist unresolved Razorpay payment webhook"
+          description: >-
+            WebhookService returned HTTP 503 because an unresolved payment.captured event
+            could not be persisted or verified in MongoDB on instance {{ $labels.instance }}.
+
+      - alert: UnresolvedPaymentConflictDetected
+        expr: increase(payment_unresolved_conflict_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+          component: payments
+        annotations:
+          summary: "Conflicting Razorpay payment event detected"
+          description: >-
+            A duplicate or second captured payment conflicted with persisted payment details
+            on instance {{ $labels.instance }}. Inspect /api/v1/platform/unresolved-payments?status=MANUAL_REVIEW.
+
+      - alert: UnresolvedPaymentManualReviewRequired
+        expr: sum by (reason) (increase(payment_unresolved_manual_review_total[15m])) > 0
+        for: 1m
+        labels:
+          severity: critical
+          component: payments
+        annotations:
+          summary: "Razorpay payment requires manual review ({{ $labels.reason }})"
+          description: >-
+            One or more captured payments moved to MANUAL_REVIEW for reason={{ $labels.reason }}.
+            Do not auto-requeue; investigate payment ownership, amount, or refund status.
+
+      - alert: UnresolvedPaymentRetryExhausted
+        expr: sum by (reason) (increase(payment_unresolved_retry_exhausted_total[15m])) > 0
+        for: 2m
+        labels:
+          severity: warning
+          component: payments
+        annotations:
+          summary: "Unresolved Razorpay payment exhausted automated retries ({{ $labels.reason }})"
+          description: >-
+            One or more operational payment reconciliation failures reached max attempts.
+            Inspect /api/v1/platform/unresolved-payments?status=RETRY_EXHAUSTED and requeue once healthy.
+
+      - alert: UnresolvedPaymentLeaseLossElevated
+        expr: sum by (instance) (increase(payment_unresolved_lease_lost_total[15m])) > 3
+        for: 5m
+        labels:
+          severity: warning
+          component: payments
+        annotations:
+          summary: "Frequent lease loss during payment reconciliation"
+          description: >-
+            Reconciliation workers lost lease ownership more than 3 times in 15m on
+            {{ $labels.instance }}. Check GC pauses, Razorpay API latency, or leaseSeconds.

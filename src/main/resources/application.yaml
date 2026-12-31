@@ -141,6 +141,11 @@ razorpay:
   key-id: ${RAZORPAY_KEY_ID:rzp_test_dummy}
   key-secret: ${RAZORPAY_KEY_SECRET:dummy}
   webhook-secret: ${RAZORPAY_WEBHOOK_SECRET:dummy}
+  api-base-url: ${RAZORPAY_API_BASE_URL:https://api.razorpay.com/v1}
+  fetch:
+    connect-timeout-ms: ${RAZORPAY_FETCH_CONNECT_TIMEOUT_MS:5000}
+    request-timeout-ms: ${RAZORPAY_FETCH_REQUEST_TIMEOUT_MS:30000}
+    max-response-bytes: ${RAZORPAY_FETCH_MAX_RESPONSE_BYTES:1048576}
   currency: INR
   plan:
     amount: 499900      # ₹4,999 in paise
@@ -159,3 +164,12 @@ subscription:
     enabled: ${SUBSCRIPTION_ENFORCEMENT_ENABLED:false}
   scheduler:
     enabled: ${SUBSCRIPTION_SCHEDULER_ENABLED:false}
+  reconciliation:
+    enabled: ${SUBSCRIPTION_RECONCILIATION_ENABLED:false}
+    poll-delay-ms: ${SUBSCRIPTION_RECONCILIATION_POLL_DELAY_MS:60000}
+    max-attempts: ${SUBSCRIPTION_RECONCILIATION_MAX_ATTEMPTS:10}
+    # 180s provides 6x headroom over HttpRazorpayPaymentFetcher's 30s hard total timeout (5s connect).
+    lease-seconds: ${SUBSCRIPTION_RECONCILIATION_LEASE_SECONDS:180}
+    batch-size: ${SUBSCRIPTION_RECONCILIATION_BATCH_SIZE:20}
+    base-backoff-seconds: ${SUBSCRIPTION_RECONCILIATION_BASE_BACKOFF_SECONDS:60}
+    max-backoff-seconds: ${SUBSCRIPTION_RECONCILIATION_MAX_BACKOFF_SECONDS:3600}

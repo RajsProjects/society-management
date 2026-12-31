@@ -2,21 +2,31 @@ package com.Application.SocietyManagement.subscription.service;
 
 import com.Application.SocietyManagement.society.enums.PaymentStatus;
 import com.Application.SocietyManagement.subscription.entity.Subscription;
+import com.Application.SocietyManagement.subscription.entity.UnresolvedPayment;
+import com.Application.SocietyManagement.subscription.enums.UnresolvedPaymentStatus;
 import com.Application.SocietyManagement.subscription.repository.SubscriptionRepository;
+import com.Application.SocietyManagement.subscription.repository.UnresolvedPaymentRepository;
 import com.razorpay.Utils;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.json.JSONObject;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.http.HttpStatus;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.*;
 
 @ExtendWith(MockitoExtension.class)
@@ -29,14 +39,21 @@ class WebhookServiceTest {
     @Mock
     private SubscriptionService subscriptionService;
 
+    @Mock
+    private UnresolvedPaymentRepository unresolvedPaymentRepository;
+
     @InjectMocks
     private WebhookService webhookService;
+
+    private SimpleMeterRegistry meterRegistry;
 
     private static final String WEBHOOK_SECRET = "whsec_supersecret123";
 
     @BeforeEach
     void setUp() {
         ReflectionTestUtils.setField(webhookService, "webhookSecret", WEBHOOK_SECRET);
+        meterRegistry = new SimpleMeterRegistry();
+        webhookService.setMeterRegistry(meterRegistry);
     }
 
     private String createPayload(String event, String orderId, String paymentId, String errorDesc) throws Exception {
@@ -88,6 +105,7 @@ class WebhookServiceTest {
         assertThat(result).isFalse();
         verifyNoInteractions(subscriptionRepository);
         verifyNoInteractions(subscriptionService);
+        verifyNoInteractions(unresolvedPaymentRepository);
     }
 
     @Test
@@ -111,20 +129,208 @@ class WebhookServiceTest {
 
         assertThat(handled).isTrue();
         verify(subscriptionService).activateSubscription(subscription, "pay_xyz", "verified-via-webhook");
+        verifyNoInteractions(unresolvedPaymentRepository);
     }
 
     @Test
-    @DisplayName("payment.captured for unknown order skips activation")
+    @DisplayName("payment.captured for unknown order durably persists unresolved payment and returns true")
     void handleWebhook_paymentCaptured_unknownOrder() throws Exception {
         String payload = createPayload("payment.captured", "order_unknown", "pay_xyz", null);
         String signature = Utils.getHash(payload, WEBHOOK_SECRET);
 
         when(subscriptionRepository.findByRazorpayOrderId("order_unknown")).thenReturn(Optional.empty());
+        when(unresolvedPaymentRepository.save(any(UnresolvedPayment.class)))
+                .thenAnswer(inv -> inv.getArgument(0));
 
         boolean handled = webhookService.handleWebhook(payload, signature);
 
         assertThat(handled).isTrue();
         verify(subscriptionService, never()).activateSubscription(any(), any(), any());
+
+        ArgumentCaptor<UnresolvedPayment> captor = ArgumentCaptor.forClass(UnresolvedPayment.class);
+        verify(unresolvedPaymentRepository).save(captor.capture());
+        UnresolvedPayment saved = captor.getValue();
+        assertThat(saved.getRazorpayOrderId()).isEqualTo("order_unknown");
+        assertThat(saved.getRazorpayPaymentId()).isEqualTo("pay_xyz");
+        assertThat(saved.getEventType()).isEqualTo("payment.captured");
+        assertThat(saved.getAmountPaise()).isEqualTo(499900L);
+        assertThat(saved.getCurrency()).isEqualTo("INR");
+        assertThat(saved.getPaymentStatus()).isEqualTo("captured");
+        assertThat(saved.getStatus()).isEqualTo(UnresolvedPaymentStatus.UNRESOLVED);
+        assertThat(saved.getAttemptCount()).isZero();
+        assertThat(saved.getNextAttemptAt()).isNotNull();
+        assertThat(meterRegistry.counter("payment.unresolved.persisted").count()).isEqualTo(1.0);
+    }
+
+    @Test
+    @DisplayName("duplicate unknown-order webhook with identical details treats DuplicateKeyException as idempotent success")
+    void handleWebhook_paymentCaptured_duplicateUnknownOrder_acknowledgedIdempotently() throws Exception {
+        String payload = createPayload("payment.captured", "order_dup", "pay_dup", null);
+        String signature = Utils.getHash(payload, WEBHOOK_SECRET);
+
+        UnresolvedPayment existing = UnresolvedPayment.builder()
+                .razorpayOrderId("order_dup")
+                .razorpayPaymentId("pay_dup")
+                .eventType("payment.captured")
+                .amountPaise(499900L)
+                .currency("INR")
+                .paymentStatus("captured")
+                .status(UnresolvedPaymentStatus.UNRESOLVED)
+                .build();
+
+        when(subscriptionRepository.findByRazorpayOrderId("order_dup")).thenReturn(Optional.empty());
+        when(unresolvedPaymentRepository.save(any(UnresolvedPayment.class)))
+                .thenThrow(new DuplicateKeyException("duplicate key"));
+        when(unresolvedPaymentRepository.findByRazorpayOrderIdAndRazorpayPaymentId("order_dup", "pay_dup"))
+                .thenReturn(Optional.of(existing));
+
+        boolean handled = webhookService.handleWebhook(payload, signature);
+
+        assertThat(handled).isTrue();
+        verify(subscriptionService, never()).activateSubscription(any(), any(), any());
+        assertThat(meterRegistry.counter("payment.unresolved.duplicate").count()).isEqualTo(1.0);
+        assertThat(meterRegistry.counter("payment.unresolved.conflict").count()).isZero();
+        assertThat(meterRegistry.counter("payment.unresolved.persisted").count()).isZero();
+    }
+
+    @Test
+    @DisplayName("conflicting duplicate unknown-order webhook flags conflict and escalates to MANUAL_REVIEW")
+    void handleWebhook_paymentCaptured_conflictingDuplicate_escalatesToManualReview() throws Exception {
+        String payload = createPayload("payment.captured", "order_conf", "pay_conf", 499900L, "INR", "captured", null);
+        String signature = Utils.getHash(payload, WEBHOOK_SECRET);
+
+        UnresolvedPayment existing = UnresolvedPayment.builder()
+                .razorpayOrderId("order_conf")
+                .razorpayPaymentId("pay_conf")
+                .eventType("payment.captured")
+                .amountPaise(99900L)
+                .currency("INR")
+                .paymentStatus("captured")
+                .status(UnresolvedPaymentStatus.UNRESOLVED)
+                .build();
+        existing.setId("u-conf");
+
+        when(subscriptionRepository.findByRazorpayOrderId("order_conf")).thenReturn(Optional.empty());
+        when(unresolvedPaymentRepository.save(any(UnresolvedPayment.class)))
+                .thenThrow(new DuplicateKeyException("duplicate key"))
+                .thenAnswer(inv -> inv.getArgument(0));
+        when(unresolvedPaymentRepository.findByRazorpayOrderIdAndRazorpayPaymentId("order_conf", "pay_conf"))
+                .thenReturn(Optional.of(existing));
+
+        boolean handled = webhookService.handleWebhook(payload, signature);
+
+        assertThat(handled).isTrue();
+        assertThat(existing.isConflictDetected()).isTrue();
+        assertThat(existing.getConflictDetails()).contains("amountPaise(99900!=499900)");
+        assertThat(existing.getStatus()).isEqualTo(UnresolvedPaymentStatus.MANUAL_REVIEW);
+        assertThat(existing.getResolutionNote()).isEqualTo("CONFLICTING_WEBHOOK_DUPLICATE");
+        assertThat(meterRegistry.counter("payment.unresolved.conflict").count()).isEqualTo(1.0);
+        assertThat(meterRegistry.counter("payment.unresolved.duplicate").count()).isZero();
+    }
+
+    @Test
+    @DisplayName("duplicate key followed by lookup failure throws 503 so Razorpay retries")
+    void handleWebhook_paymentCaptured_duplicateLookupFailure_throws503() throws Exception {
+        String payload = createPayload("payment.captured", "order_df", "pay_df", null);
+        String signature = Utils.getHash(payload, WEBHOOK_SECRET);
+
+        when(subscriptionRepository.findByRazorpayOrderId("order_df")).thenReturn(Optional.empty());
+        when(unresolvedPaymentRepository.save(any(UnresolvedPayment.class)))
+                .thenThrow(new DuplicateKeyException("duplicate key"));
+        when(unresolvedPaymentRepository.findByRazorpayOrderIdAndRazorpayPaymentId("order_df", "pay_df"))
+                .thenThrow(new DataAccessResourceFailureException("Mongo down"));
+
+        assertThatThrownBy(() -> webhookService.handleWebhook(payload, signature))
+                .isInstanceOf(ResponseStatusException.class)
+                .satisfies(ex -> assertThat(((ResponseStatusException) ex).getStatusCode())
+                        .isEqualTo(HttpStatus.SERVICE_UNAVAILABLE));
+        assertThat(meterRegistry.counter("payment.unresolved.persist_failed").count()).isEqualTo(1.0);
+    }
+
+    @Test
+    @DisplayName("known-order ALREADY_ACTIVATED with different paymentId persists MANUAL_REVIEW anomaly")
+    void handleWebhook_paymentCaptured_differentPaymentAlreadyActivated_recordsManualReview() throws Exception {
+        String payload = createPayload("payment.captured", "order_double", "pay_second", null);
+        String signature = Utils.getHash(payload, WEBHOOK_SECRET);
+
+        Subscription subscription = Subscription.builder()
+                .societyId("soc-dbl")
+                .razorpayOrderId("order_double")
+                .amount(499900L)
+                .currency("INR")
+                .paymentStatus(PaymentStatus.SUCCESS)
+                .razorpayPaymentId("pay_first")
+                .build();
+        subscription.setId("sub-dbl");
+
+        when(subscriptionRepository.findByRazorpayOrderId("order_double")).thenReturn(Optional.of(subscription));
+        when(subscriptionService.activateSubscription(subscription, "pay_second", "verified-via-webhook"))
+                .thenReturn(SubscriptionService.ActivationStatus.ALREADY_ACTIVATED);
+        when(subscriptionRepository.findById("sub-dbl")).thenReturn(Optional.of(subscription));
+        when(unresolvedPaymentRepository.save(any(UnresolvedPayment.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        assertThat(webhookService.handleWebhook(payload, signature)).isTrue();
+
+        ArgumentCaptor<UnresolvedPayment> captor = ArgumentCaptor.forClass(UnresolvedPayment.class);
+        verify(unresolvedPaymentRepository).save(captor.capture());
+        assertThat(captor.getValue().getStatus()).isEqualTo(UnresolvedPaymentStatus.MANUAL_REVIEW);
+        assertThat(captor.getValue().getResolutionNote()).isEqualTo("DIFFERENT_PAYMENT_ALREADY_ACTIVATED");
+        assertThat(captor.getValue().getResolvedSubscriptionId()).isEqualTo("sub-dbl");
+        assertThat(captor.getValue().getResolvedSocietyId()).isEqualTo("soc-dbl");
+    }
+
+    @Test
+    @DisplayName("known-order INVALID_STATE persists MANUAL_REVIEW and NOT_FOUND persists UNRESOLVED")
+    void handleWebhook_paymentCaptured_invalidStateAndNotFound_persistedDurably() throws Exception {
+        String invalidPayload = createPayload("payment.captured", "order_inv", "pay_inv", null);
+        Subscription invSub = Subscription.builder()
+                .societyId("soc-inv").razorpayOrderId("order_inv").amount(499900L).currency("INR")
+                .paymentStatus(PaymentStatus.REFUNDED).build();
+        invSub.setId("sub-inv");
+
+        when(subscriptionRepository.findByRazorpayOrderId("order_inv")).thenReturn(Optional.of(invSub));
+        when(subscriptionService.activateSubscription(invSub, "pay_inv", "verified-via-webhook"))
+                .thenReturn(SubscriptionService.ActivationStatus.INVALID_STATE);
+        when(unresolvedPaymentRepository.save(any(UnresolvedPayment.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        assertThat(webhookService.handleWebhook(invalidPayload, Utils.getHash(invalidPayload, WEBHOOK_SECRET))).isTrue();
+
+        String nfPayload = createPayload("payment.captured", "order_nf", "pay_nf", null);
+        Subscription nfSub = Subscription.builder()
+                .societyId("soc-nf").razorpayOrderId("order_nf").amount(499900L).currency("INR")
+                .paymentStatus(PaymentStatus.PENDING).build();
+        nfSub.setId("sub-nf");
+
+        when(subscriptionRepository.findByRazorpayOrderId("order_nf")).thenReturn(Optional.of(nfSub));
+        when(subscriptionService.activateSubscription(nfSub, "pay_nf", "verified-via-webhook"))
+                .thenReturn(SubscriptionService.ActivationStatus.NOT_FOUND);
+
+        assertThat(webhookService.handleWebhook(nfPayload, Utils.getHash(nfPayload, WEBHOOK_SECRET))).isTrue();
+
+        ArgumentCaptor<UnresolvedPayment> captor = ArgumentCaptor.forClass(UnresolvedPayment.class);
+        verify(unresolvedPaymentRepository, times(2)).save(captor.capture());
+        assertThat(captor.getAllValues().get(0).getStatus()).isEqualTo(UnresolvedPaymentStatus.MANUAL_REVIEW);
+        assertThat(captor.getAllValues().get(0).getResolutionNote()).isEqualTo("SUBSCRIPTION_INVALID_STATE");
+        assertThat(captor.getAllValues().get(1).getStatus()).isEqualTo(UnresolvedPaymentStatus.UNRESOLVED);
+    }
+
+    @Test
+    @DisplayName("unknown-order MongoDB persistence failure throws 503 so Razorpay retries")
+    void handleWebhook_paymentCaptured_unknownOrderPersistFailure_throws503() throws Exception {
+        String payload = createPayload("payment.captured", "order_dbfail", "pay_dbfail", null);
+        String signature = Utils.getHash(payload, WEBHOOK_SECRET);
+
+        when(subscriptionRepository.findByRazorpayOrderId("order_dbfail")).thenReturn(Optional.empty());
+        when(unresolvedPaymentRepository.save(any(UnresolvedPayment.class)))
+                .thenThrow(new DataAccessResourceFailureException("Mongo unreachable"));
+
+        assertThatThrownBy(() -> webhookService.handleWebhook(payload, signature))
+                .isInstanceOf(ResponseStatusException.class)
+                .satisfies(ex -> assertThat(((ResponseStatusException) ex).getStatusCode())
+                        .isEqualTo(HttpStatus.SERVICE_UNAVAILABLE));
+
+        verify(subscriptionService, never()).activateSubscription(any(), any(), any());
+        assertThat(meterRegistry.counter("payment.unresolved.persist_failed").count()).isEqualTo(1.0);
     }
 
     @Test
