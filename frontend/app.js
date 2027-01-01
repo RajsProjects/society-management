@@ -2348,6 +2348,7 @@
     if (usedEl) usedEl.textContent = '—';
     if (uptimeEl) uptimeEl.textContent = '—';
     if (typeof window.renderPlatformSocieties === 'function') window.renderPlatformSocieties();
+    clearFloatingToast();
     renderBillingSummary();
     renderPlanGrid();
   }
@@ -2965,6 +2966,20 @@
   };
 
   let toastTimer = null;
+  function clearFloatingToast() {
+    if (toastTimer !== null) {
+      clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    const toast = document.getElementById('appFloatingToast');
+    const toastMsg = document.getElementById('floatingToastMsg');
+    if (toast) {
+      toast.classList.remove('show');
+      toast.classList.remove('is-error');
+    }
+    if (toastMsg) toastMsg.textContent = '';
+  }
+
   window.showFloatingToast = function (msg, type) {
     const toast = document.getElementById('appFloatingToast');
     const toastMsg = document.getElementById('floatingToastMsg');
@@ -2978,10 +2993,19 @@
     if (errorIcon) errorIcon.style.display = type === 'error' ? '' : 'none';
 
     toast.classList.add('show');
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => {
+    if (toastTimer !== null) {
+      clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    const toastGeneration = billingCheckoutGeneration;
+    const scheduledTimer = setTimeout(() => {
+      if (toastTimer === scheduledTimer) {
+        toastTimer = null;
+      }
+      if (toastGeneration !== billingCheckoutGeneration) return;
       toast.classList.remove('show');
     }, type === 'error' ? 6500 : 2800);
+    toastTimer = scheduledTimer;
   };
 
   /**

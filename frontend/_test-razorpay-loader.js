@@ -36,6 +36,8 @@ function extractBillingHarnessSource() {
   const platformMetricsEnd = appSource.indexOf('\n  // Society Admin Broadcast App', platformMetricsStart);
   const joinCodeStart = appSource.indexOf('  async function lookupJoinCode(code, fallbackName) {');
   const joinCodeEnd = appSource.indexOf('\n  // Propose Issue', joinCodeStart);
+  const toastStart = appSource.indexOf('  let toastTimer = null;');
+  const toastEnd = appSource.indexOf('\n  /**\n   * Surfaces an API failure', toastStart);
   const unauthStart = appSource.indexOf("  window.addEventListener('samaaj:unauthorized', function (event) {");
   const unauthEnd = appSource.indexOf('\n  });', unauthStart) + '\n  });'.length;
   const bootstrapStart = appSource.indexOf('  async function bootstrapPortal() {');
@@ -50,6 +52,7 @@ function extractBillingHarnessSource() {
   assert(platformSocStart > 0 && platformSocEnd > platformSocStart, 'Could not locate platform societies loader');
   assert(platformMetricsStart > 0 && platformMetricsEnd > platformMetricsStart, 'Could not locate fetchLivePlatformMetrics');
   assert(joinCodeStart > 0 && joinCodeEnd > joinCodeStart, 'Could not locate lookupJoinCode');
+  assert(toastStart > 0 && toastEnd > toastStart, 'Could not locate floating toast block');
   assert(unauthStart > 0 && unauthEnd > unauthStart, 'Could not locate samaaj:unauthorized listener');
   assert(bootstrapStart > 0 && showAuthStart > bootstrapStart, 'Could not locate bootstrapPortal/enterPortal');
   return (
@@ -64,6 +67,7 @@ function extractBillingHarnessSource() {
     appSource.slice(platformSocStart, platformSocEnd) + '\n' +
     appSource.slice(platformMetricsStart, platformMetricsEnd) + '\n' +
     appSource.slice(joinCodeStart, joinCodeEnd) + '\n' +
+    appSource.slice(toastStart, toastEnd) + '\n' +
     appSource.slice(unauthStart, unauthEnd)
   );
 }
@@ -237,6 +241,7 @@ function createHarness(options) {
   };
   sandbox.window = sandbox;
 
+  const mockShowFloatingToast = (msg, type) => toasts.push({ msg, type });
   const instrumented = BILLING_SOURCE + `
     window.__test = {
       loadRazorpayCheckout,
@@ -256,15 +261,20 @@ function createHarness(options) {
       loadPlatformSocieties,
       fetchLivePlatformMetrics,
       lookupJoinCode,
+      realShowFloatingToast: window.showFloatingToast,
+      clearFloatingToast,
       getGeneration: () => billingCheckoutGeneration,
       getBillingLoadError: () => billingLoadError,
       getPromise: () => razorpayScriptPromise,
       getInFlight: () => billingCheckoutInFlight,
       getOrderAttempt: () => pendingOrderAttempt,
-      getPendingVerification: () => pendingVerification
+      getPendingVerification: () => pendingVerification,
+      getToastTimer: () => toastTimer
     };
   `;
   vm.runInNewContext(instrumented, sandbox);
+  // Restore toast recorder for existing tests that assert recorded toast arrays.
+  sandbox.showFloatingToast = mockShowFloatingToast;
 
   function fireAllTimers() {
     const pending = Array.from(timers.values());
@@ -2077,6 +2087,71 @@ test('handleSendPlatformBroadcast ignores delayed response after session switch 
   assert.strictEqual(hOk.elements.platformBroadcastHeadline.value, '');
   assert.strictEqual(hOk.elements.platformBroadcastNotes.value, '');
   assert.strictEqual(hOk.sandbox.state.notifications.length, 1);
+});
+
+test('logout clears floating toast timer and DOM, stale toast callback cannot dismiss User B toast, and new-session toast works', () => {
+  const h = createHarness();
+  const classes = new Set();
+  const toastEl = {
+    classList: {
+      add: (c) => classes.add(c),
+      remove: (c) => classes.delete(c),
+      toggle: (c, force) => {
+        if (force) classes.add(c);
+        else classes.delete(c);
+      },
+      contains: (c) => classes.has(c)
+    }
+  };
+  const toastMsgEl = { textContent: '' };
+  h.elements.appFloatingToast = toastEl;
+  h.elements.floatingToastMsg = toastMsgEl;
+  h.elements.toastIconSuccess = { style: { display: '' } };
+  h.elements.toastIconError = { style: { display: '' } };
+
+  // User A sees the payment-pending error toast.
+  h.sandbox.__test.realShowFloatingToast(
+    'Payment was submitted, but confirmation is delayed or still pending.',
+    'error'
+  );
+  assert.strictEqual(classes.has('show'), true);
+  assert.strictEqual(classes.has('is-error'), true);
+  assert(toastMsgEl.textContent.includes('confirmation is delayed'));
+  assert.strictEqual(h.timers.size, 1);
+  const timerA = Array.from(h.timers.values())[0];
+  assert.strictEqual(timerA.delay, 6500);
+  const staleCallbackA = timerA.fn;
+
+  // User A logs out before the 6.5s timer expires.
+  h.sandbox.window.logout();
+  assert.strictEqual(classes.has('show'), false, 'Logout must hide floating toast');
+  assert.strictEqual(classes.has('is-error'), false, 'Logout must clear error toast class');
+  assert.strictEqual(toastMsgEl.textContent, '', 'Logout must clear toast message text');
+  assert.strictEqual(h.timers.size, 0, 'Logout must cancel pending toast timer');
+  assert.strictEqual(h.clearedTimers.includes(timerA.id), true);
+  assert.strictEqual(h.sandbox.__test.getToastTimer(), null);
+
+  // User B logs in and triggers a legitimate new-session toast.
+  h.sandbox.Session.token = 'token-b';
+  h.sandbox.__test.realShowFloatingToast('Welcome to Beta Gardens.', 'success');
+  assert.strictEqual(classes.has('show'), true);
+  assert.strictEqual(classes.has('is-error'), false);
+  assert.strictEqual(toastMsgEl.textContent, 'Welcome to Beta Gardens.');
+  assert.strictEqual(h.timers.size, 1);
+  const timerB = Array.from(h.timers.values())[0];
+  assert.strictEqual(timerB.delay, 2800);
+
+  // A retained stale callback from User A must not dismiss User B's toast or clear User B's timer.
+  staleCallbackA();
+  assert.strictEqual(classes.has('show'), true, 'Stale toast callback must not hide User B toast');
+  assert.strictEqual(toastMsgEl.textContent, 'Welcome to Beta Gardens.');
+  assert.strictEqual(h.sandbox.__test.getToastTimer(), timerB.id);
+
+  // User B's own timer dismisses cleanly.
+  h.fireAllTimers();
+  assert.strictEqual(classes.has('show'), false);
+  assert.strictEqual(h.timers.size, 0);
+  assert.strictEqual(h.sandbox.__test.getToastTimer(), null);
 });
 
 let completedAll = false;
