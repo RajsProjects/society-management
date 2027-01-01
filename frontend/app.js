@@ -27,48 +27,58 @@
   // Every domain collection below is populated exclusively by the loaders
   // in this file, from the backend. The chat and notification collections are the
   // only local ones, because the backend has no message or notification API yet.
-  let state = {
-    user: {
-      name: '',
-      email: '',
-      role: 'RESIDENT',
-      flat: '',
-      initials: ''
-    },
-    society: {
-      name: '',
-      code: '',
-      totalFlats: 0,
-      occupiedFlats: 0
-    },
+  function createEmptyWorkspaceState() {
+    return {
+      user: {
+        name: '',
+        email: '',
+        role: 'RESIDENT',
+        platformRole: 'SOCIETY_USER',
+        flat: '',
+        initials: ''
+      },
+      society: {
+        id: '',
+        name: '',
+        code: '',
+        totalFlats: 0,
+        occupiedFlats: 0,
+        plan: null,
+        subscriptionStatus: null,
+        trialEndsAt: null,
+        subscriptionEndsAt: null
+      },
 
-    complaints: [],
-    bills: [],
-    issues: [],
-    announcements: [],
-    residents: [],
-    adminUsers: [],
-    chatGroups: [],
-    activeChatId: null,
-    chatFilterCategory: 'ALL',
-    chatSearchQuery: '',
-    chatMessages: {},
-    groupMembers: [],
-    selectedNotificationForModal: null,
-    notifications: [],
-    notificationFilter: 'ALL'
-  };
+      complaints: [],
+      bills: [],
+      issues: [],
+      announcements: [],
+      residents: [],
+      adminUsers: [],
+      platformSocieties: [],
+      chatGroups: [],
+      activeChatId: null,
+      chatFilterCategory: 'ALL',
+      chatSearchQuery: '',
+      chatMessages: {},
+      groupMembers: [],
+      selectedNotificationForModal: null,
+      notifications: [],
+      notificationFilter: 'ALL',
 
+      // Paged metadata for each collection, populated by the loaders.
+      complaintsPage: null,
+      billsPage: null,
+      issuesPage: null,
+      announcementsPage: null,
+      residentsPage: null,
+      adminUsersPage: null,
+      stats: null,
+      myVotes: []
+    };
+  }
 
-  // Paged metadata for each collection, populated by the loaders.
-  state.complaintsPage = null;
-  state.billsPage = null;
-  state.issuesPage = null;
-  state.announcementsPage = null;
-  state.residentsPage = null;
-  state.adminUsersPage = null;
-  state.stats = null;
-  state.myVotes = [];
+  let state = createEmptyWorkspaceState();
 
 
   // ── DOM References ──
@@ -209,6 +219,7 @@
         throw new Api.ApiError('The server did not return a session token.', 500);
       }
 
+      clearBillingCheckoutState();
       Session.setSession(data.token, {
         email: email,
         firstName: data.firstName,
@@ -264,16 +275,20 @@
    * The token is never trusted on its own for identity - /users/me is the source of truth.
    */
   async function bootstrapPortal() {
+    const sessionGeneration = billingCheckoutGeneration;
     let profile = Session.profile;
 
     try {
       const me = await Api.get('/users/me');
+      if (sessionGeneration !== billingCheckoutGeneration) return;
       if (me) {
         profile = Object.assign({}, profile || {}, me);
         Session.setProfile(profile);
       }
     } catch (err) {
+      if (sessionGeneration !== billingCheckoutGeneration) return;
       if (err && (err.status === 401 || err.status === 403)) {
+        clearBillingCheckoutState();
         Session.clear();
         showAuthScreen('Your session is no longer valid. Please sign in again.');
         return;
@@ -282,16 +297,20 @@
     }
 
     let society = null;
+    let societyLoadFailed = false;
     try {
       society = await Api.get('/societies/me');
+      if (sessionGeneration !== billingCheckoutGeneration) return;
     } catch (_) {
+      if (sessionGeneration !== billingCheckoutGeneration) return;
       society = null;
+      societyLoadFailed = true;
     }
 
-    enterPortal(profile, society);
+    enterPortal(profile, society, societyLoadFailed);
   }
 
-  function enterPortal(profile, society) {
+  function enterPortal(profile, society, societyLoadFailed) {
     const p = profile || {};
     const name = [p.firstName, p.lastName].filter(Boolean).join(' ') || p.email || 'Resident';
 
@@ -302,16 +321,18 @@
     state.user.flat = p.apartmentNumber || '';
     state.user.initials = Session.initials || 'RS';
 
-    if (society) {
-      state.society.name = society.name || '';
-      state.society.code = society.joinCode || '';
-      state.society.totalFlats = society.totalFlats || 0;
-      state.society.occupiedFlats = society.occupiedFlats || 0;
-      state.society.plan = society.plan || null;
-      state.society.subscriptionStatus = society.subscriptionStatus || null;
-      state.society.trialEndsAt = society.trialEndsAt || null;
-      state.society.subscriptionEndsAt = society.subscriptionEndsAt || null;
-    }
+    billingLoadError = Boolean(societyLoadFailed || !society);
+    state.society = society ? {
+      id: society.id || Session.societyId || '',
+      name: society.name || '',
+      code: society.joinCode || '',
+      totalFlats: society.totalFlats || 0,
+      occupiedFlats: society.occupiedFlats || 0,
+      plan: society.plan || null,
+      subscriptionStatus: society.subscriptionStatus || null,
+      trialEndsAt: society.trialEndsAt || null,
+      subscriptionEndsAt: society.subscriptionEndsAt || null
+    } : createEmptyWorkspaceState().society;
 
     const emailDisp = document.getElementById('platformAdminEmailDisplay');
     const shieldEmailDisp = document.getElementById('shieldUserEmail');
@@ -320,6 +341,9 @@
 
     if (societySwitcherCard) societySwitcherCard.textContent = state.society.name || 'Your society';
     if (sidebarSocietyCode) sidebarSocietyCode.textContent = state.society.code || '';
+
+    renderBillingSummary();
+    renderPlanGrid();
 
     authScreen.style.display = 'none';
     appScreen.style.display = 'flex';
@@ -336,6 +360,7 @@
   }
 
   window.logout = function () {
+    clearBillingCheckoutState();
     Session.clear();
     showAuthScreen();
   };
@@ -604,46 +629,58 @@
      ------------------------------------------------------------------------- */
 
   async function loadComplaints(page) {
+    const requestGeneration = billingCheckoutGeneration;
     const filter = document.getElementById('complaintsFilter');
     const status = filter && filter.value && filter.value !== 'ALL' ? filter.value : undefined;
     const result = await Data.loadComplaints({ page: page || 0, status: status });
+    if (requestGeneration !== billingCheckoutGeneration) return null;
     state.complaints = result.items;
     state.complaintsPage = result;
     return result;
   }
 
   async function loadBills(page) {
+    const requestGeneration = billingCheckoutGeneration;
     const filter = document.getElementById('billsFilter');
     const status = filter && filter.value && filter.value !== 'ALL' ? filter.value : undefined;
     const result = await Data.loadBills({ page: page || 0, status: status });
+    if (requestGeneration !== billingCheckoutGeneration) return null;
     state.bills = result.items;
     state.billsPage = result;
     return result;
   }
 
   async function loadIssues(page) {
+    const requestGeneration = billingCheckoutGeneration;
     const result = await Data.loadIssues({ page: page || 0 });
+    if (requestGeneration !== billingCheckoutGeneration) return null;
     state.issues = result.items;
     state.issuesPage = result;
     return result;
   }
 
   async function loadAnnouncements(page) {
+    const requestGeneration = billingCheckoutGeneration;
     const result = await Data.loadAnnouncements({ page: page || 0 });
+    if (requestGeneration !== billingCheckoutGeneration) return null;
     state.announcements = result.items;
     state.announcementsPage = result;
     return result;
   }
 
   async function loadResidents(page) {
+    const requestGeneration = billingCheckoutGeneration;
     const result = await Data.loadResidents({ page: page || 0 });
+    if (requestGeneration !== billingCheckoutGeneration) return null;
     state.residents = result.items;
     state.residentsPage = result;
     return result;
   }
 
   async function loadDashboardStats() {
+    const requestGeneration = billingCheckoutGeneration;
     const stats = await Data.loadDashboardStats();
+    if (requestGeneration !== billingCheckoutGeneration) return null;
     state.stats = stats;
     return stats;
   }
@@ -653,8 +690,10 @@
    * There is no message API yet, so the conversation pane stays empty on purpose.
    */
   async function loadMyGroup() {
+    const requestGeneration = billingCheckoutGeneration;
     try {
       const group = await Api.get('/groups/my-group');
+      if (requestGeneration !== billingCheckoutGeneration) return null;
       if (!group) return null;
 
       state.chatGroups = [{
@@ -675,6 +714,7 @@
       state.groupMembers = group.members || [];
       return state.chatGroups[0];
     } catch (err) {
+      if (requestGeneration !== billingCheckoutGeneration) return null;
       state.chatGroups = [];
       state.groupMembers = [];
       return null;
@@ -685,6 +725,7 @@
    * Loads every live collection the workspace renders.
    */
   async function loadWorkspace() {
+    const requestGeneration = billingCheckoutGeneration;
     showSkeleton('dashboardMetrics', true);
 
     const tasks = [
@@ -701,6 +742,7 @@
     }
 
     const settled = await Promise.allSettled(tasks);
+    if (requestGeneration !== billingCheckoutGeneration) return;
     const failed = settled.filter(function (r) { return r.status === 'rejected'; }).length;
 
     showSkeleton('dashboardMetrics', false);
@@ -881,9 +923,14 @@
   };
 
   window.reloadComplaints = function (page) {
+    const requestGeneration = billingCheckoutGeneration;
     loadComplaints(page || 0)
-      .then(renderComplaintsTable)
+      .then(function () {
+        if (requestGeneration !== billingCheckoutGeneration) return;
+        renderComplaintsTable();
+      })
       .catch(function (err) {
+        if (requestGeneration !== billingCheckoutGeneration) return;
         showErrorToast(err, 'Could not load complaints: ');
       });
   };
@@ -954,9 +1001,14 @@
   };
 
   window.reloadBills = function (page) {
+    const requestGeneration = billingCheckoutGeneration;
     loadBills(page || 0)
-      .then(renderBillsTable)
+      .then(function () {
+        if (requestGeneration !== billingCheckoutGeneration) return;
+        renderBillsTable();
+      })
       .catch(function (err) {
+        if (requestGeneration !== billingCheckoutGeneration) return;
         showErrorToast(err, 'Could not load invoices: ');
       });
   };
@@ -1061,9 +1113,14 @@
   };
 
   window.reloadResidents = function (page) {
+    const requestGeneration = billingCheckoutGeneration;
     loadResidents(page || 0)
-      .then(renderDirectoryTable)
+      .then(function () {
+        if (requestGeneration !== billingCheckoutGeneration) return;
+        renderDirectoryTable();
+      })
       .catch(function (err) {
+        if (requestGeneration !== billingCheckoutGeneration) return;
         showErrorToast(err, 'Could not load residents: ');
       });
   };
@@ -1472,8 +1529,10 @@
    * The response is a PagedResponse<SocietyResponse>.
    */
   async function loadPlatformSocieties() {
+    const requestGeneration = billingCheckoutGeneration;
     try {
       const page = await Api.get('/societies', { page: 0, size: 50 });
+      if (requestGeneration !== billingCheckoutGeneration) return;
       const rows = (page && page.content) || [];
       state.platformSocieties = rows.map(function (s) {
         return {
@@ -1493,6 +1552,7 @@
       });
       renderPlatformSocieties();
     } catch (err) {
+      if (requestGeneration !== billingCheckoutGeneration) return;
       if (err && err.status === 0) {
         showFloatingToast('Cannot reach the server. Showing the last known registry.');
       }
@@ -1553,17 +1613,20 @@
         ? 'Approve ' + soc.name + ' (' + soc.code + ')? Residents will be able to register with its join code.'
         : 'Reject ' + soc.name + ' (' + soc.code + ')? The society will not be able to accept registrations.',
       async function () {
+        const requestGeneration = billingCheckoutGeneration;
         try {
           await Api.patch('/societies/' + socId + '/verify', {
             status: isApproved ? 'ACTIVE' : 'REJECTED',
             rejectionReason: isApproved ? null : 'Incomplete documentation'
           });
+          if (requestGeneration !== billingCheckoutGeneration) return;
           soc.status = isApproved ? 'ACTIVE' : 'REJECTED';
           renderPlatformSocieties();
           showFloatingToast(isApproved
             ? 'Approved society: ' + soc.name
             : 'Rejected verification for: ' + soc.name);
         } catch (err) {
+          if (requestGeneration !== billingCheckoutGeneration) return;
           showErrorToast(err, 'Verification update failed: ');
         }
       },
@@ -1605,12 +1668,15 @@
     const submitBtn = e.target.querySelector('button[type="submit"]');
     if (submitBtn) submitBtn.disabled = true;
 
+    const requestGeneration = billingCheckoutGeneration;
     try {
       await Api.post('/societies/register', form);
+      if (requestGeneration !== billingCheckoutGeneration) return;
       closeModal('onboardSocietyModal');
       showFloatingToast('Society submitted for verification: ' + payload.name);
       await loadPlatformSocieties();
     } catch (err) {
+      if (requestGeneration !== billingCheckoutGeneration) return;
       showErrorToast(err, 'Registration failed: ');
     } finally {
       if (submitBtn) submitBtn.disabled = false;
@@ -1638,17 +1704,21 @@
     state.notifications.unshift(newNotif);
     renderNotificationItems();
 
+    const requestGeneration = billingCheckoutGeneration;
     try {
       await Api.post('/platform/broadcast', {
         title: headline,
         message: notes,
         version: version || 'v2.5'
       });
+      if (requestGeneration !== billingCheckoutGeneration) return;
       showFloatingToast('Global Platform Broadcast dispatched to all society admins');
     } catch (err) {
+      if (requestGeneration !== billingCheckoutGeneration) return;
       showErrorToast(err, 'Broadcast failed: ');
     }
 
+    if (requestGeneration !== billingCheckoutGeneration) return;
     const hInput = document.getElementById('platformBroadcastHeadline');
     const nInput = document.getElementById('platformBroadcastNotes');
     if (hInput) hInput.value = '';
@@ -1657,9 +1727,11 @@
 
   async function fetchLivePlatformMetrics() {
     if (!Session.isAuthenticated()) return;
+    const requestGeneration = billingCheckoutGeneration;
 
     try {
       const data = await Api.get('/platform/overview');
+      if (requestGeneration !== billingCheckoutGeneration) return;
       if (!data) return;
       const usedEl = document.getElementById('infraJvmUsed');
       const uptimeEl = document.getElementById('infraUptime');
@@ -1670,6 +1742,7 @@
         uptimeEl.textContent = `${hrs} hrs, ${mins % 60} mins`;
       }
     } catch (_) {
+      if (requestGeneration !== billingCheckoutGeneration) return;
       // Telemetry is non-critical; leave the last known values on screen.
     }
   }
@@ -2061,8 +2134,10 @@
   };
 
   async function lookupJoinCode(code, fallbackName) {
+    const requestGeneration = billingCheckoutGeneration;
     try {
       const society = await Api.get('/societies/join/' + encodeURIComponent(code));
+      if (requestGeneration !== billingCheckoutGeneration) return false;
       if (!society) return false;
 
       const label = society.name || fallbackName || code;
@@ -2076,6 +2151,7 @@
       showFloatingToast('Society confirmed: ' + label);
       return true;
     } catch (err) {
+      if (requestGeneration !== billingCheckoutGeneration) return false;
       const message = err && err.status === 404
         ? 'No society is registered with that join code.'
         : 'Could not verify the join code: ' + (err && err.message ? err.message : 'request failed');
@@ -2159,17 +2235,27 @@
   };
 
   window.reloadAnnouncements = function (page) {
+    const requestGeneration = billingCheckoutGeneration;
     loadAnnouncements(page || 0)
-      .then(renderAnnouncements)
+      .then(function () {
+        if (requestGeneration !== billingCheckoutGeneration) return;
+        renderAnnouncements();
+      })
       .catch(function (err) {
+        if (requestGeneration !== billingCheckoutGeneration) return;
         showErrorToast(err, 'Could not load notices: ');
       });
   };
 
   window.reloadIssues = function (page) {
+    const requestGeneration = billingCheckoutGeneration;
     loadIssues(page || 0)
-      .then(renderIssues)
+      .then(function () {
+        if (requestGeneration !== billingCheckoutGeneration) return;
+        renderIssues();
+      })
       .catch(function (err) {
+        if (requestGeneration !== billingCheckoutGeneration) return;
         showErrorToast(err, 'Could not load proposals: ');
       });
   };
@@ -2200,13 +2286,86 @@
      9. SAAS SURFACES: PROFILE & SECURITY, PLAN & BILLING, USER MANAGEMENT
      ========================================================================= */
 
-  const PLAN_CATALOG = [
-    { key: 'TRIAL', name: 'Trial', price: 'Free', period: 'during the trial window', capacity: 'Full access while you evaluate Samaaj', selfServe: false },
-    { key: 'BASIC', name: 'Basic', price: '₹999', period: 'per month', capacity: 'Up to 50 flats', selfServe: true },
-    { key: 'GROWTH', name: 'Growth', price: '₹2,499', period: 'per month', capacity: 'Up to 200 flats', selfServe: true },
-    { key: 'SCALE', name: 'Scale', price: '₹4,999', period: 'per month', capacity: 'Up to 500 flats', selfServe: true },
-    { key: 'ENTERPRISE', name: 'Enterprise', price: 'Custom', period: '', capacity: 'Unlimited flats with a dedicated account manager', selfServe: false }
-  ];
+  const SUBSCRIPTION_PLAN = {
+    key: 'STANDARD',
+    name: 'Standard Plan',
+    price: '₹4,999',
+    period: '/ 28 days',
+    capacity: 'Full CivicLink / Samaaj access for your society for 28 days.'
+  };
+
+  const PAYMENT_SESSION_EXPIRED_MESSAGE =
+    'Your session expired while confirming your payment. Do not start another payment yet. ' +
+    'Sign in again and check Plan & Billing to confirm your subscription status, or contact ' +
+    SUPPORT_EMAIL + ' if it remains pending.';
+
+  let billingCheckoutInFlight = false;
+  let billingCheckoutLabel = '';
+  let billingCheckoutGeneration = 0;
+  let billingLoadError = false;
+  let pendingOrderAttempt = null; // { key, societyId } — reused only for retrying the same logical create-order
+  let pendingVerification = null; // In-memory only: { societyId, razorpayOrderId, razorpayPaymentId, razorpaySignature, idempotencyKey }
+
+  function newIdempotencyKey(prefix) {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return prefix + '-' + crypto.randomUUID();
+    }
+    return prefix + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
+  }
+
+  function getOrCreateOrderIdempotencyKey() {
+    const societyId = Session.societyId || state.society.id || '';
+    if (pendingOrderAttempt && pendingOrderAttempt.societyId === societyId) {
+      return pendingOrderAttempt.key;
+    }
+    const key = newIdempotencyKey('sub-order');
+    pendingOrderAttempt = { key: key, societyId: societyId };
+    return key;
+  }
+
+  function setBillingCheckoutInFlight(inFlight, label) {
+    billingCheckoutInFlight = Boolean(inFlight);
+    billingCheckoutLabel = billingCheckoutInFlight ? (label || 'Processing...') : '';
+    renderPlanGrid();
+  }
+
+  function clearBillingCheckoutState() {
+    billingCheckoutGeneration++;
+    billingCheckoutInFlight = false;
+    billingCheckoutLabel = '';
+    billingLoadError = false;
+    pendingOrderAttempt = null;
+    pendingVerification = null;
+    Object.assign(state, createEmptyWorkspaceState());
+    if (societySwitcherCard) societySwitcherCard.textContent = 'Your society';
+    if (sidebarSocietyCode) sidebarSocietyCode.textContent = '';
+    const emailDisp = document.getElementById('platformAdminEmailDisplay');
+    const shieldEmailDisp = document.getElementById('shieldUserEmail');
+    if (emailDisp) emailDisp.textContent = '';
+    if (shieldEmailDisp) shieldEmailDisp.textContent = '';
+    const usedEl = document.getElementById('infraJvmUsed');
+    const uptimeEl = document.getElementById('infraUptime');
+    if (usedEl) usedEl.textContent = '—';
+    if (uptimeEl) uptimeEl.textContent = '—';
+    if (typeof window.renderPlatformSocieties === 'function') window.renderPlatformSocieties();
+    clearFloatingToast();
+    renderBillingSummary();
+    renderPlanGrid();
+  }
+
+  function isAmbiguousVerificationError(err) {
+    const status = err && typeof err.status === 'number' ? err.status : 0;
+    if (status === 0 || status >= 500 || status === 429) {
+      return true;
+    }
+    if (status === 409) {
+      // Backend returns 409 both for IdempotencyFilter IN_PROGRESS (safe to retry)
+      // and for SubscriptionService INVALID_STATE ("cannot be activated from its current payment status").
+      const msg = String((err && err.message) || '').toLowerCase();
+      return !msg.includes('cannot be activated from its current payment status');
+    }
+    return false;
+  }
 
   /* -------------------------------------------------------------------------
      PROFILE & SECURITY
@@ -2307,12 +2466,13 @@
      ------------------------------------------------------------------------- */
 
   function renderBillingSummary() {
+    const unavailable = billingLoadError && !state.society.plan && !state.society.subscriptionStatus;
     setText('billingSocietyName', state.society.name || 'your society');
-    setText('billingCurrentPlan', Data.titleCase(state.society.plan) || '—');
-    setText('billingStatus', Data.titleCase(state.society.subscriptionStatus) || '—');
+    setText('billingCurrentPlan', Data.titleCase(state.society.plan) || (unavailable ? 'Unavailable' : '—'));
+    setText('billingStatus', Data.titleCase(state.society.subscriptionStatus) || (unavailable ? 'Unavailable' : '—'));
 
     const isTrial = state.society.subscriptionStatus === 'TRIAL';
-    setText('billingExpiryLabel', isTrial ? 'Trial ends on' : 'Renews on');
+    setText('billingExpiryLabel', isTrial ? 'Trial ends on' : 'Expires on');
 
     const expiry = isTrial ? state.society.trialEndsAt : state.society.subscriptionEndsAt;
     setText('billingExpiry', expiry ? Data.formatDate(expiry) : '—');
@@ -2321,131 +2481,342 @@
   function renderPlanGrid() {
     const grid = document.getElementById('planGrid');
     if (!grid) return;
-    const current = state.society.plan;
+    const isActiveStandard =
+      state.society.plan === SUBSCRIPTION_PLAN.key &&
+      state.society.subscriptionStatus === 'ACTIVE';
+    const hasPendingVerification = Boolean(pendingVerification);
+    const isBillingUnavailable = billingLoadError && !state.society.plan && !state.society.subscriptionStatus;
+    const idleLabel = hasPendingVerification
+      ? 'Retry Verification'
+      : (isActiveStandard ? 'Renew for 28 days' : 'Subscribe — ' + SUBSCRIPTION_PLAN.price);
+    const label = billingCheckoutInFlight
+      ? (billingCheckoutLabel || 'Processing...')
+      : (isBillingUnavailable && !hasPendingVerification ? 'Status unavailable' : idleLabel);
+    const clickHandler = hasPendingVerification ? 'retryPendingVerification()' : 'handleSubscribePlan()';
+    const pendingNotice = hasPendingVerification
+      ? `<p class="inline-note" role="status" style="margin: 4px 0 0;">Payment was submitted, but confirmation is delayed or still pending. Do not start another payment — click Retry Verification, or use Refresh to check your subscription status. Pending verification state is kept only for this tab; if your subscription does not update, contact ${escape(SUPPORT_EMAIL)} before paying again.</p>`
+      : (isBillingUnavailable
+        ? `<p class="inline-note" role="status" style="margin: 4px 0 0;">Subscription status could not be loaded right now. Click Refresh to retry before starting a payment.</p>`
+        : '');
+    const disabledAttr = billingCheckoutInFlight
+      ? 'disabled aria-busy="true"'
+      : (isBillingUnavailable && !hasPendingVerification ? 'disabled' : '');
 
-    grid.innerHTML = PLAN_CATALOG.map(function (plan) {
-      const isCurrent = plan.key === current;
-      const label = isCurrent
-        ? 'Current plan'
-        : (plan.selfServe ? 'Switch to ' + plan.name : 'Contact sales');
-      return `
-        <div class="plan-card ${isCurrent ? 'current' : ''}">
-          <div class="plan-card-head">
-            <h4>${escape(plan.name)}</h4>
-            <span class="plan-price">${escape(plan.price)} ${plan.period ? `<small>${escape(plan.period)}</small>` : ''}</span>
-          </div>
-          <p class="plan-capacity">${escape(plan.capacity)}</p>
-          <button type="button" class="${isCurrent ? 'btn-cancel' : 'btn-primary-action'}" ${isCurrent || !plan.selfServe ? 'disabled' : ''} onclick="handleChangePlan('${plan.key}')">
-            ${escape(label)}
-          </button>
+    grid.innerHTML = `
+      <div class="plan-card ${isActiveStandard ? 'current' : ''}">
+        <div class="plan-card-head">
+          <h4>${escape(SUBSCRIPTION_PLAN.name)}</h4>
+          <span class="plan-price">${escape(SUBSCRIPTION_PLAN.price)} <small>${escape(SUBSCRIPTION_PLAN.period)}</small></span>
         </div>
-      `;
-    }).join('');
+        <p class="plan-capacity">${escape(SUBSCRIPTION_PLAN.capacity)}</p>
+        ${pendingNotice}
+        <button type="button" id="subscribePlanBtn" class="btn-primary-action" ${disabledAttr} onclick="${clickHandler}">
+          ${escape(label)}
+        </button>
+      </div>
+    `;
   }
 
   window.refreshBilling = async function () {
+    const requestGeneration = billingCheckoutGeneration;
     renderBillingSummary();
     renderPlanGrid();
     try {
       const society = await Api.get('/societies/me');
+      if (requestGeneration !== billingCheckoutGeneration) return;
       if (society) {
+        billingLoadError = false;
+        state.society.id = society.id || state.society.id || Session.societyId || '';
+        state.society.name = society.name || state.society.name || '';
+        state.society.code = society.joinCode || state.society.code || '';
+        state.society.totalFlats = society.totalFlats !== undefined && society.totalFlats !== null
+          ? society.totalFlats
+          : (state.society.totalFlats ?? 0);
+        state.society.occupiedFlats = society.occupiedFlats !== undefined && society.occupiedFlats !== null
+          ? society.occupiedFlats
+          : (state.society.occupiedFlats ?? 0);
         state.society.plan = society.plan;
         state.society.subscriptionStatus = society.subscriptionStatus;
         state.society.trialEndsAt = society.trialEndsAt;
         state.society.subscriptionEndsAt = society.subscriptionEndsAt;
+        if (societySwitcherCard) societySwitcherCard.textContent = state.society.name || 'Your society';
+        if (sidebarSocietyCode) sidebarSocietyCode.textContent = state.society.code || '';
         renderBillingSummary();
         renderPlanGrid();
       }
     } catch (err) {
-      showErrorToast(err, 'Could not refresh the subscription: ');
+      if (requestGeneration !== billingCheckoutGeneration) return;
+      if (!state.society.plan && !state.society.subscriptionStatus) {
+        billingLoadError = true;
+        renderBillingSummary();
+        renderPlanGrid();
+      }
+      showErrorToast(err, 'Could not refresh the subscription');
     }
   };
 
-  window.handleChangePlan = function (plan) {
-    const entry = PLAN_CATALOG.find(function (p) { return p.key === plan; });
-    if (!entry) return;
-    if (!entry.selfServe) {
-      showFloatingToast(entry.key === 'ENTERPRISE'
-        ? 'Enterprise plans are sold by our team. Contact support to upgrade.'
-        : 'The trial plan is assigned automatically when your society is approved.');
-      return;
-    }
+  window.handleSubscribePlan = function () {
+    if (billingCheckoutInFlight || pendingVerification) return;
+    const isActiveStandard =
+      state.society.plan === SUBSCRIPTION_PLAN.key &&
+      state.society.subscriptionStatus === 'ACTIVE';
+    const prompt = isActiveStandard
+      ? 'Renew your society subscription for ' + SUBSCRIPTION_PLAN.price + ' ' + SUBSCRIPTION_PLAN.period + '?'
+      : 'Subscribe your society for ' + SUBSCRIPTION_PLAN.price + ' ' + SUBSCRIPTION_PLAN.period + '?';
 
     confirmAction(
-      'Move your society to the ' + entry.name + ' plan (' + entry.price + ' ' + entry.period + ')?',
-      function () { startPlanCheckout(plan); },
-      { confirmLabel: 'Continue to payment' }
+      prompt,
+      function () { startPlanCheckout(); },
+      { confirmLabel: 'Continue to payment', danger: false }
     );
   };
 
+  const RAZORPAY_SCRIPT_TIMEOUT_MS = 15000;
   let razorpayScriptPromise = null;
+  let razorpayScriptAttemptId = 0;
 
   function loadRazorpayCheckout() {
     if (window.Razorpay) return Promise.resolve(true);
     if (razorpayScriptPromise) return razorpayScriptPromise;
 
-    razorpayScriptPromise = new Promise(function (resolve) {
-      const script = document.createElement('script');
-      script.src = 'https://checkout.razorpay.com/v1/checkout.js';
-      script.async = true;
-      script.onload = function () { resolve(true); };
-      script.onerror = function () { resolve(false); };
-      document.head.appendChild(script);
+    const attemptId = ++razorpayScriptAttemptId;
+    const script = document.createElement('script');
+    script.src = 'https://checkout.razorpay.com/v1/checkout.js';
+    script.async = true;
+
+    let settled = false;
+    let timeoutId = null;
+    let failAttemptRef = null;
+    let loadPromise = null;
+
+    loadPromise = new Promise(function (resolve) {
+      function clearPendingTimer() {
+        if (timeoutId !== null) {
+          clearTimeout(timeoutId);
+          timeoutId = null;
+        }
+      }
+
+      function detachHandlers() {
+        script.onload = null;
+        script.onerror = null;
+      }
+
+      function resetCachedPromiseIfCurrent() {
+        if (attemptId === razorpayScriptAttemptId && loadPromise !== null && razorpayScriptPromise === loadPromise) {
+          razorpayScriptPromise = null;
+        }
+      }
+
+      function removeScriptIfAttached() {
+        if (script.parentNode && typeof script.parentNode.removeChild === 'function') {
+          script.parentNode.removeChild(script);
+        } else if (typeof script.remove === 'function') {
+          script.remove();
+        }
+      }
+
+      function failAttempt() {
+        if (settled) return;
+        settled = true;
+        clearPendingTimer();
+        detachHandlers();
+        resetCachedPromiseIfCurrent();
+        try {
+          removeScriptIfAttached();
+        } catch (_) {
+          // Ensure loadPromise settles even if DOM removal throws unexpectedly.
+        }
+        resolve(false);
+      }
+
+      failAttemptRef = failAttempt;
+
+      script.onload = function () {
+        if (settled) return;
+        if (window.Razorpay) {
+          settled = true;
+          clearPendingTimer();
+          detachHandlers();
+          resetCachedPromiseIfCurrent();
+          resolve(true);
+          return;
+        }
+        failAttempt();
+      };
+
+      script.onerror = function () {
+        failAttempt();
+      };
+
+      timeoutId = setTimeout(failAttempt, RAZORPAY_SCRIPT_TIMEOUT_MS);
     });
-    return razorpayScriptPromise;
+
+    if (settled) {
+      return loadPromise;
+    }
+    razorpayScriptPromise = loadPromise;
+    try {
+      document.head.appendChild(script);
+    } catch (_) {
+      failAttemptRef();
+    }
+    return loadPromise;
   }
 
-  async function startPlanCheckout(plan) {
+  async function startPlanCheckout() {
+    if (billingCheckoutInFlight || pendingVerification) return;
+    const checkoutGeneration = billingCheckoutGeneration;
+    setBillingCheckoutInFlight(true, 'Creating order...');
+
+    const orderKey = getOrCreateOrderIdempotencyKey();
     let order;
     try {
-      order = await Api.post('/subscriptions/create-order', { plan: plan });
+      order = await Api.post(
+        '/subscriptions/create-order',
+        { plan: SUBSCRIPTION_PLAN.key },
+        { headers: { 'Idempotency-Key': orderKey } }
+      );
     } catch (err) {
-      showErrorToast(err, 'Could not create the payment order: ');
+      if (checkoutGeneration !== billingCheckoutGeneration) return;
+      const status = err && typeof err.status === 'number' ? err.status : 0;
+      if (status !== 0 && status !== 409 && status < 500) {
+        pendingOrderAttempt = null;
+      }
+      setBillingCheckoutInFlight(false);
+      showErrorToast(err, 'Could not create the payment order');
       return;
     }
 
+    if (checkoutGeneration !== billingCheckoutGeneration) return;
+
     if (!order || !order.razorpayOrderId || !order.keyId) {
+      pendingOrderAttempt = null;
+      setBillingCheckoutInFlight(false);
       showFloatingToast('The server did not return a usable payment order.');
       return;
     }
 
     const loaded = await loadRazorpayCheckout();
+    if (checkoutGeneration !== billingCheckoutGeneration) return;
     if (!loaded) {
+      // Preserve pendingOrderAttempt so retrying after a transient script-load failure
+      // replays the already-created order instead of creating a duplicate pending order.
+      setBillingCheckoutInFlight(false);
       showFloatingToast('The Razorpay checkout could not be loaded. Check your network and try again.');
       return;
     }
 
-    const checkout = new window.Razorpay({
-      key: order.keyId,
-      amount: order.amount,
-      currency: order.currency || 'INR',
-      order_id: order.razorpayOrderId,
-      name: 'Samaaj',
-      description: 'Samaaj subscription - ' + plan,
-      theme: { color: '#966340' },
-      handler: function (response) {
-        verifyPlanPayment(response, plan);
-      },
-      modal: {
-        ondismiss: function () {
-          showFloatingToast('Payment was cancelled.');
+    let paymentHandlerInvoked = false;
+    try {
+      const checkout = new window.Razorpay({
+        key: order.keyId,
+        amount: order.amount,
+        currency: order.currency || 'INR',
+        order_id: order.razorpayOrderId,
+        name: 'Samaaj',
+        description: 'Samaaj subscription - ' + SUBSCRIPTION_PLAN.price + ' ' + SUBSCRIPTION_PLAN.period,
+        theme: { color: '#966340' },
+        handler: function (response) {
+          if (checkoutGeneration !== billingCheckoutGeneration) return;
+          paymentHandlerInvoked = true;
+          pendingOrderAttempt = null;
+          verifyPlanPayment(response, false);
+        },
+        modal: {
+          ondismiss: function () {
+            if (checkoutGeneration !== billingCheckoutGeneration || paymentHandlerInvoked) return;
+            pendingOrderAttempt = null;
+            setBillingCheckoutInFlight(false);
+            showFloatingToast('Payment was cancelled.');
+          }
         }
-      }
-    });
-    checkout.open();
+      });
+      setBillingCheckoutInFlight(true, 'Checkout open...');
+      checkout.open();
+    } catch (err) {
+      if (checkoutGeneration !== billingCheckoutGeneration) return;
+      pendingOrderAttempt = null;
+      setBillingCheckoutInFlight(false);
+      showErrorToast(err, 'Could not open Razorpay checkout');
+    }
   }
 
-  async function verifyPlanPayment(response, plan) {
+  function createPendingVerification(response) {
+    const orderId = response && response.razorpay_order_id ? response.razorpay_order_id : '';
+    const paymentId = response && response.razorpay_payment_id ? response.razorpay_payment_id : '';
+    const signature = response && response.razorpay_signature ? response.razorpay_signature : '';
+    const idempotencyKey = orderId && paymentId
+      ? 'sub-verify-' + orderId + '-' + paymentId
+      : newIdempotencyKey('sub-verify');
+    return {
+      societyId: Session.societyId || state.society.id || '',
+      razorpayOrderId: orderId,
+      razorpayPaymentId: paymentId,
+      razorpaySignature: signature,
+      idempotencyKey: idempotencyKey
+    };
+  }
+
+  window.retryPendingVerification = function () {
+    if (billingCheckoutInFlight || !pendingVerification) return;
+    const currentSocietyId = Session.societyId || state.society.id || '';
+    if (pendingVerification.societyId !== currentSocietyId) {
+      pendingVerification = null;
+      renderPlanGrid();
+      return;
+    }
+    return verifyPlanPayment(pendingVerification, true);
+  };
+
+  async function verifyPlanPayment(responseOrPending, isRetry) {
+    const verificationGeneration = billingCheckoutGeneration;
+    const verification = isRetry
+      ? responseOrPending
+      : createPendingVerification(responseOrPending);
+    pendingVerification = verification;
+    setBillingCheckoutInFlight(true, isRetry ? 'Retrying verification...' : 'Verifying payment...');
     try {
-      await Api.post('/subscriptions/verify-payment', {
-        razorpayOrderId: response.razorpay_order_id,
-        razorpayPaymentId: response.razorpay_payment_id,
-        razorpaySignature: response.razorpay_signature
-      });
-      showFloatingToast('Payment verified. The ' + Data.titleCase(plan) + ' plan is active.');
+      await Api.post(
+        '/subscriptions/verify-payment',
+        {
+          razorpayOrderId: verification.razorpayOrderId,
+          razorpayPaymentId: verification.razorpayPaymentId,
+          razorpaySignature: verification.razorpaySignature
+        },
+        { headers: { 'Idempotency-Key': verification.idempotencyKey } }
+      );
+      if (verificationGeneration !== billingCheckoutGeneration) return;
+      pendingVerification = null;
+      pendingOrderAttempt = null;
+      showFloatingToast('Payment verified. Your 28-day subscription is active.');
       await window.refreshBilling();
     } catch (err) {
-      showErrorToast(err, 'Payment verification failed: ');
+      if (verificationGeneration !== billingCheckoutGeneration) return;
+      const status = err && typeof err.status === 'number' ? err.status : 0;
+      if (status === 401) {
+        // Session expired: clear local checkout state and explain that payment status
+        // may still need confirmation (samaaj:unauthorized handles this first for Api calls).
+        clearBillingCheckoutState();
+        if (typeof Session.clear === 'function') Session.clear();
+        if (typeof showAuthScreen === 'function') showAuthScreen(PAYMENT_SESSION_EXPIRED_MESSAGE);
+        return;
+      }
+      if (isAmbiguousVerificationError(err)) {
+        // Keep pendingVerification intact so the user cannot start a duplicate payment
+        // before retrying verification of this submitted payment.
+        showFloatingToast('Payment was submitted, but confirmation is delayed or still pending. Do not start another payment — click Retry Verification, use Refresh to check your subscription status, or contact ' + SUPPORT_EMAIL + ' if it remains pending.', 'error');
+      } else {
+        // Definitive rejection (400 invalid signature, 403 denied, 404 order missing,
+        // 422 key mismatch, or 409 INVALID_STATE from SubscriptionService).
+        pendingVerification = null;
+        pendingOrderAttempt = null;
+        showErrorToast(err, 'Payment verification failed');
+      }
+    } finally {
+      if (verificationGeneration === billingCheckoutGeneration) {
+        setBillingCheckoutInFlight(false);
+      }
     }
   }
 
@@ -2454,6 +2825,7 @@
      ------------------------------------------------------------------------- */
 
   async function loadAdminUsers(page) {
+    const requestGeneration = billingCheckoutGeneration;
     const roleFilter = document.getElementById('adminUsersRoleFilter');
     const statusFilter = document.getElementById('adminUsersStatusFilter');
     const result = await Data.loadAdminUsers({
@@ -2461,16 +2833,20 @@
       role: roleFilter && roleFilter.value ? roleFilter.value : undefined,
       status: statusFilter && statusFilter.value ? statusFilter.value : undefined
     });
+    if (requestGeneration !== billingCheckoutGeneration) return null;
     state.adminUsers = result.items;
     state.adminUsersPage = result;
     return result;
   }
 
   window.reloadAdminUsers = async function (page) {
+    const requestGeneration = billingCheckoutGeneration;
     try {
       await loadAdminUsers(page || 0);
+      if (requestGeneration !== billingCheckoutGeneration) return;
       renderAdminUsersTable();
     } catch (err) {
+      if (requestGeneration !== billingCheckoutGeneration) return;
       showErrorToast(err, 'Could not load users: ');
     }
   };
@@ -2590,6 +2966,20 @@
   };
 
   let toastTimer = null;
+  function clearFloatingToast() {
+    if (toastTimer !== null) {
+      clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    const toast = document.getElementById('appFloatingToast');
+    const toastMsg = document.getElementById('floatingToastMsg');
+    if (toast) {
+      toast.classList.remove('show');
+      toast.classList.remove('is-error');
+    }
+    if (toastMsg) toastMsg.textContent = '';
+  }
+
   window.showFloatingToast = function (msg, type) {
     const toast = document.getElementById('appFloatingToast');
     const toastMsg = document.getElementById('floatingToastMsg');
@@ -2603,10 +2993,19 @@
     if (errorIcon) errorIcon.style.display = type === 'error' ? '' : 'none';
 
     toast.classList.add('show');
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => {
+    if (toastTimer !== null) {
+      clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    const toastGeneration = billingCheckoutGeneration;
+    const scheduledTimer = setTimeout(() => {
+      if (toastTimer === scheduledTimer) {
+        toastTimer = null;
+      }
+      if (toastGeneration !== billingCheckoutGeneration) return;
       toast.classList.remove('show');
     }, type === 'error' ? 6500 : 2800);
+    toastTimer = scheduledTimer;
   };
 
   /**
@@ -2629,9 +3028,20 @@
   };
 
   // A 401 anywhere in the app means the session is gone - drop straight back to sign in.
-  window.addEventListener('samaaj:unauthorized', function () {
+  window.addEventListener('samaaj:unauthorized', function (event) {
+    const detail = event && event.detail;
+    if (detail && detail.token && detail.token !== Session.token) {
+      return;
+    }
+    if ((!detail || !detail.token) && !Session.token && !pendingVerification && !billingCheckoutInFlight && !state.user.email) {
+      return;
+    }
+    const hadPendingVerification = Boolean(pendingVerification);
+    clearBillingCheckoutState();
     Session.clear();
-    showAuthScreen('Your session has expired. Please sign in again.');
+    showAuthScreen(hadPendingVerification
+      ? PAYMENT_SESSION_EXPIRED_MESSAGE
+      : 'Your session has expired. Please sign in again.');
   });
 
   window.updateApiStatusIndicator = async function () {

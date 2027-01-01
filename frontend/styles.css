@@ -1644,27 +1644,37 @@ body {
   }
 
   .topbar {
-    height: calc(58px + var(--safe-top));
-    padding: var(--safe-top) calc(12px + var(--safe-right)) 0 calc(12px + var(--safe-left));
-    gap: 8px;
+    height: auto;
+    min-height: calc(56px + var(--safe-top));
+    padding: calc(10px + var(--safe-top)) calc(12px + var(--safe-right)) 10px calc(12px + var(--safe-left));
+    gap: 8px 8px;
+    flex-wrap: wrap;
+    align-items: center;
     width: 100%;
     box-sizing: border-box;
   }
 
   .topbar-left {
-    flex: 1;
+    order: 1;
+    flex: 1 1 auto;
     min-width: 0;
     display: flex;
     align-items: center;
     gap: 8px;
   }
 
-  .page-title {
+  .page-heading {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .page-title,
+  .page-heading h1 {
     font-size: 1.05rem;
+    line-height: 1.25;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    max-width: 140px;
   }
 
   .topbar-right {
@@ -1672,6 +1682,15 @@ body {
     flex-shrink: 0;
     display: flex;
     align-items: center;
+  }
+
+  .topbar-actions {
+    display: contents;
+  }
+
+  #btnGlobalAction {
+    order: 2;
+    flex-shrink: 0;
   }
 
   .btn-primary-action {
@@ -1903,9 +1922,9 @@ body {
     grid-template-columns: 1fr;
   }
 
-  .page-title {
-    max-width: 110px;
-    font-size: 0.95rem;
+  .page-title,
+  .page-heading h1 {
+    font-size: 0.96rem;
   }
 
   .btn-primary-action {
@@ -3244,6 +3263,66 @@ body {
   letter-spacing: 0.04em;
 }
 
+@media (max-width: 768px) {
+  .notification-wrap {
+    order: 2;
+    flex-shrink: 0;
+  }
+
+  .topbar-icon-btn {
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    border-radius: var(--radius-sm);
+  }
+
+  .notification-panel {
+    position: fixed;
+    top: calc(56px + var(--safe-top) + 6px);
+    left: 12px;
+    right: 12px;
+    width: auto;
+    max-width: none;
+  }
+
+  .verified-role-badge {
+    order: 3;
+    flex: 0 0 100%;
+    min-width: 0;
+    width: 100%;
+    padding: 7px 12px;
+    gap: 8px;
+    border-radius: var(--radius-md);
+    box-sizing: border-box;
+  }
+
+  .role-badge-text-wrap {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .role-badge-title {
+    font-size: 0.75rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+
+  .role-badge-subtitle {
+    font-size: 0.64rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    flex-shrink: 0;
+    max-width: 48%;
+  }
+}
+
 
 
 
@@ -3443,7 +3522,8 @@ body {
 /* -- Plan & Billing -- */
 .plan-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(260px, 420px));
+  justify-content: center;
   gap: 16px;
 }
 

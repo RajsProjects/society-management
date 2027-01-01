@@ -160,7 +160,10 @@
 
     if (!response.ok) {
       if (response.status === 401) {
-        signalUnauthorized();
+        // Ignore stale 401 responses when the active token already changed (logout or newer login).
+        if (bearer && token() === bearer) {
+          signalUnauthorized(bearer);
+        }
       }
       throw new ApiError(extractMessage(body, response.status), response.status, responseTrace, body);
     }
@@ -194,9 +197,15 @@
     return 'Request failed with status ' + status;
   }
 
-  function signalUnauthorized() {
-    localStorage.removeItem(TOKEN_KEY);
-    global.dispatchEvent(new CustomEvent('samaaj:unauthorized'));
+  function signalUnauthorized(failedToken) {
+    if (!failedToken || token() !== failedToken) return;
+    global.dispatchEvent(new CustomEvent('samaaj:unauthorized', {
+      detail: { token: failedToken }
+    }));
+    // Remove only if a listener has not already cleared or replaced the session token.
+    if (token() === failedToken) {
+      localStorage.removeItem(TOKEN_KEY);
+    }
   }
 
   /**
