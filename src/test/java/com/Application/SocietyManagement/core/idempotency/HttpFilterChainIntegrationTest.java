@@ -62,6 +62,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.lenient;
@@ -277,7 +278,8 @@ class HttpFilterChainIntegrationTest {
 
         verify(idempotencyService, never()).claimKey(anyString(), anyString(), org.mockito.ArgumentMatchers.anyLong());
         assertThat(fakeRedis).isEmpty();
-        assertThat(output.getOut()).contains("POST /api/v1/complaints").contains("401");
+        awaitLogContains(output, r1.getHeaders().getFirst("X-Trace-Id"), "POST /api/v1/complaints", "401");
+        awaitLogContains(output, r2.getHeaders().getFirst("X-Trace-Id"), "POST /api/v1/complaints", "401");
     }
 
     @Test
@@ -289,13 +291,14 @@ class HttpFilterChainIntegrationTest {
         ResponseEntity<String> r1 = restTemplate.exchange(
                 "/api/v1/auth/invite", HttpMethod.POST, new HttpEntity<>(inviteBody, headers), String.class);
         assertThat(r1.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
-        assertThat(r1.getHeaders().getFirst("X-Trace-Id")).isNotBlank();
+        String traceId = r1.getHeaders().getFirst("X-Trace-Id");
+        assertThat(traceId).isNotBlank();
         verify(customUserDetailsService, times(1)).loadUserByUsername("res@a.example");
         // /api/v1/auth is intentionally allow-listed in SubscriptionEnforcementFilter
         verify(societyRepository, never()).findById("soc-A");
         // 403 must be released, never cached in Redis
         assertThat(fakeRedis).isEmpty();
-        assertThat(output.getOut()).contains("POST /api/v1/auth/invite").contains("403");
+        awaitLogContains(output, traceId, "POST /api/v1/auth/invite", "403");
     }
 
     @Test
@@ -390,7 +393,7 @@ class HttpFilterChainIntegrationTest {
         verify(customUserDetailsService, times(1)).loadUserByUsername("admin@a.example");
         verify(societyRepository, times(1)).findById("soc-A");
         verify(idempotencyService, never()).claimKey(anyString(), anyString(), org.mockito.ArgumentMatchers.anyLong());
-        assertThat(output.getOut()).contains("402");
+        awaitLogContains(output, r402.getHeaders().getFirst("X-Trace-Id"), "POST /api/v1/complaints", "402");
 
         // 2. Rate limit -> 429, increment called EXACTLY once (no double RateLimitingFilter execution)
         when(valueOperations.increment(anyString())).thenReturn(6L);
@@ -400,7 +403,7 @@ class HttpFilterChainIntegrationTest {
         assertThat(r429.getStatusCode()).isEqualTo(HttpStatus.TOO_MANY_REQUESTS);
         assertThat(r429.getHeaders().getFirst("X-Trace-Id")).isNotBlank();
         verify(valueOperations, times(1)).increment(anyString());
-        assertThat(output.getOut()).contains("POST /api/v1/auth/login").contains("429");
+        awaitLogContains(output, r429.getHeaders().getFirst("X-Trace-Id"), "POST /api/v1/auth/login", "429");
     }
 
     @Test
@@ -416,7 +419,7 @@ class HttpFilterChainIntegrationTest {
         assertThat(r500.getStatusCode()).isEqualTo(HttpStatus.INTERNAL_SERVER_ERROR);
         assertThat(r500.getHeaders().getFirst("X-Trace-Id")).isNotBlank();
         assertThat(fakeRedis).isEmpty();
-        assertThat(output.getOut()).contains("500");
+        awaitLogContains(output, r500.getHeaders().getFirst("X-Trace-Id"), "POST /api/v1/complaints", "500");
 
         ResponseEntity<String> r201 = restTemplate.exchange(
                 "/api/v1/complaints", HttpMethod.POST, new HttpEntity<>(body, jsonHeaders(tokenAdminA, "retry-key")), String.class);
@@ -514,7 +517,20 @@ class HttpFilterChainIntegrationTest {
         assertThat(authRes.getBody()).contains("Payload Too Large");
         verify(idempotencyService, never()).claimKey(anyString(), anyString(), org.mockito.ArgumentMatchers.anyLong());
         assertThat(fakeRedis).isEmpty();
-        assertThat(output.getOut()).contains("413");
+        awaitLogContains(output, authRes.getHeaders().getFirst("X-Trace-Id"), "POST /api/v1/complaints", "413");
+    }
+
+    private static void awaitLogContains(CapturedOutput output, String traceId, String... expectedTokens) {
+        await()
+                .atMost(Duration.ofSeconds(3))
+                .pollInterval(Duration.ofMillis(10))
+                .untilAsserted(() -> {
+                    String out = output.getOut();
+                    assertThat(out).contains("[" + traceId + "]");
+                    for (String token : expectedTokens) {
+                        assertThat(out).contains(token);
+                    }
+                });
     }
 
     @Test

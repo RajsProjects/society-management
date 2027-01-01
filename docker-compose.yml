@@ -44,6 +44,8 @@ services:
     volumes:
       - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./observability/alerts:/etc/prometheus/alerts:ro
+      # File containing a valid ROLE_PLATFORM_ADMIN Bearer JWT for /actuator/prometheus scrapes.
+      - ${PROMETHEUS_SCRAPE_TOKEN_FILE:-./observability/secrets/prometheus_scrape_token}:/etc/prometheus/secrets/prometheus_scrape_token:ro
       - prometheus-data:/prometheus
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'

@@ -40,6 +40,7 @@ build/
 .env.development.local
 .env.test.local
 .env.production.local
+observability/secrets/
 k8s/secret.yaml
 *.pem
 *.key

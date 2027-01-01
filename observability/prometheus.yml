@@ -4,10 +4,18 @@ global:
 
 rule_files:
   - "alerts/redis-fail-open.rules.yml"
+  - "alerts/unresolved-payments.rules.yml"
 
 scrape_configs:
   - job_name: 'society-management'
     metrics_path: '/actuator/prometheus'
+    # /actuator/prometheus requires ROLE_PLATFORM_ADMIN in SecurityConfig.
+    # Supply a valid PLATFORM_ADMIN Bearer token via a mounted read-only secret file.
+    # Note: jwt.expiration is 24h (86400000ms); rotate this file before expiry until a
+    # dedicated non-interactive scrape credential is configured.
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/prometheus_scrape_token
     static_configs:
       - targets: ['app:8080']
     scrape_interval: 5s
