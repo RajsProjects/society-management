@@ -3050,6 +3050,11 @@
     if (!text || !dot) return;
 
     const current = Api.baseUrl();
+    if (!current) {
+      dot.className = 'api-status-dot offline';
+      text.textContent = (Api.configError && Api.configError()) || 'API URL not configured';
+      return;
+    }
     text.textContent = 'Probing ' + current + '...';
     dot.className = 'api-status-dot';
 
@@ -3070,6 +3075,10 @@
   };
 
   window.setApiPreset = function (url) {
+    if (!url) {
+      showFloatingToast('Production API URL is configured in config.js on deployed hosts.');
+      return;
+    }
     const input = document.getElementById('apiBaseInput');
     if (input) input.value = url;
   };
@@ -3078,10 +3087,15 @@
     const input = document.getElementById('apiBaseInput');
     const val = (input && input.value ? input.value : '').trim();
     if (!val) {
-      showToast('Please enter a valid API URL', 'error');
+      showFloatingToast('Please enter a valid API URL', 'error');
       return;
     }
-    Api.setBaseUrl(val);
+    try {
+      Api.setBaseUrl(val);
+    } catch (err) {
+      showFloatingToast(err && err.message ? err.message : 'Invalid API base URL.', 'error');
+      return;
+    }
     closeModal('apiConfigModal');
     showFloatingToast('Server URL set. Checking connection...');
     await window.updateApiStatusIndicator();
