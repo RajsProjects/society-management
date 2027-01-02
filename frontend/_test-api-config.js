@@ -142,8 +142,23 @@ test('index.html loads config.js before api.js and avoids duplicate hardcoded pr
   assert(configIdx > 0, 'index.html must load config.js');
   assert(apiIdx > configIdx, 'config.js must load strictly before api.js');
   assert(!indexHtml.includes('api.samaaj.in'), 'Stale api.samaaj.in preset must be removed');
-  assert(!indexHtml.includes('society-management-api-jys1.onrender.com'), 'Production URL must live only in config.js');
-  assert(!apiSource.includes('society-management-api-jys1.onrender.com'), 'api.js must not duplicate the production URL');
+  const expectedRenderHost = new URL(EXPECTED_RENDER_API).hostname.toLowerCase();
+  assert(expectedRenderHost.length > 0, 'Expected production hostname must be non-empty');
+  assert.strictEqual(
+    indexHtml.toLowerCase().split(expectedRenderHost).length - 1,
+    0,
+    'Production URL must live only in config.js'
+  );
+  assert.strictEqual(
+    apiSource.toLowerCase().split(expectedRenderHost).length - 1,
+    0,
+    'api.js must not duplicate the production URL'
+  );
+  assert.strictEqual(
+    configSource.toLowerCase().split(expectedRenderHost).length - 1,
+    1,
+    'config.js must define the expected production URL once'
+  );
 });
 
 test('missing production configuration fails clearly without falling back to same-origin /api/v1', async () => {
