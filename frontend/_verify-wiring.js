@@ -57,6 +57,7 @@ const apiDefRe = /\b(get|post|put|patch|del|request|discoverBase):\s*(?:function
 while ((m = apiDefRe.exec(apiJs))) apiMethods.add(m[1]);
 apiMethods.add('ApiError');
 apiMethods.add('baseUrl');
+apiMethods.add('configError');
 apiMethods.add('setBaseUrl');
 apiMethods.add('testConnection');
 const usedApi = new Set();

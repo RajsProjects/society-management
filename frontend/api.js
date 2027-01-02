@@ -3,7 +3,7 @@
  * Single source of truth for every HTTP call to the Spring Boot backend.
  *
  * Responsibilities:
- *   - Resolve and cache the backend base URL (same-origin in prod, probed in dev)
+ *   - Resolve, validate, and cache the backend base URL (runtime config in prod, probed in dev)
  *   - Attach the Bearer token to every request
  *   - Normalise every failure into an ApiError with a trace id
  *   - Signal 401 expiry to the app shell via the `samaaj:unauthorized` event
@@ -40,44 +40,179 @@
   }
 
   function isLocalhost(host) {
-    return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '0.0.0.0';
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]' || host === '0.0.0.0';
+  }
+
+  function isNonLocalHttpOrigin() {
+    return Boolean(
+      global.location &&
+      /^https?:$/.test(global.location.protocol) &&
+      global.location.hostname &&
+      !isLocalhost(global.location.hostname)
+    );
+  }
+
+  function isAndroidAssetOrigin() {
+    return Boolean(
+      global.location &&
+      global.location.protocol === 'https:' &&
+      global.location.hostname === 'appassets.androidplatform.net'
+    );
+  }
+
+  function validateBaseUrl(value, sourceLabel) {
+    const raw = typeof value === 'string' ? value.trim() : '';
+    if (!raw) {
+      return { url: '', error: 'Invalid API base URL in ' + sourceLabel + ': value is empty.' };
+    }
+    if (/\s/.test(raw) || raw.includes('\\') || !/^https?:\/\//i.test(raw)) {
+      return {
+        url: '',
+        error: 'Invalid API base URL in ' + sourceLabel + ': expected an absolute http(s) URL.'
+      };
+    }
+
+    const rawPath = raw.replace(/^https?:\/\/[^/?#]*/i, '').split(/[?#]/)[0];
+    if (/(^|\/)\.\.?(\/|$)/.test(rawPath) || /%2e/i.test(rawPath)) {
+      return {
+        url: '',
+        error: 'Invalid API base URL in ' + sourceLabel + ': dot-segments are not allowed.'
+      };
+    }
+
+    let parsed;
+    try {
+      parsed = new URL(raw);
+    } catch (_) {
+      return { url: '', error: 'Invalid API base URL in ' + sourceLabel + ': could not parse URL.' };
+    }
+
+    if (!parsed.hostname || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+      return {
+        url: '',
+        error: 'Invalid API base URL in ' + sourceLabel + ': invalid scheme or host.'
+      };
+    }
+    if (parsed.username || parsed.password) {
+      return {
+        url: '',
+        error: 'Invalid API base URL in ' + sourceLabel + ': embedded credentials are not allowed.'
+      };
+    }
+    if (parsed.search || parsed.hash) {
+      return {
+        url: '',
+        error: 'Invalid API base URL in ' + sourceLabel + ': query strings and fragments are not allowed.'
+      };
+    }
+    if (!parsed.pathname || parsed.pathname === '/') {
+      return {
+        url: '',
+        error: 'Invalid API base URL in ' + sourceLabel + ': include an API path prefix (for example, /api/v1).'
+      };
+    }
+    if (
+      isNonLocalHttpOrigin() &&
+      global.location.protocol === 'https:' &&
+      parsed.protocol === 'http:'
+    ) {
+      return {
+        url: '',
+        error: 'Invalid API base URL in ' + sourceLabel + ': HTTPS pages require an HTTPS API base URL.'
+      };
+    }
+
+    return { url: trimSlash(parsed.href), error: null };
+  }
+
+  function readBridgeHost() {
+    if (!global.AndroidBridge || typeof global.AndroidBridge.getBackendHost !== 'function') {
+      return { host: null, error: null };
+    }
+    try {
+      const value = global.AndroidBridge.getBackendHost();
+      return { host: value ? String(value) : null, error: null };
+    } catch (_) {
+      return { host: null, error: 'Failed to read API base URL from AndroidBridge.getBackendHost().' };
+    }
   }
 
   /**
    * Resolution order:
-   *   1. Explicit override  -> localStorage.samaaj_api_url (Settings UI / debugging)
-   *   2. Native Bridge      -> window.AndroidBridge.getBackendHost() (Android container)
-   *   3. Window global      -> window.SAMAAJ_API_BASE (injected by the deploy template)
-   *   4. Same origin        -> "/api/v1" when served over https/http from a non-localhost host
-   *   5. Dev fallback       -> candidate discovery or DEV_CANDIDATES[0]
+   *   Local dev (localhost / loopback) and native Android file:// container:
+   *     1. Explicit override  -> localStorage.samaaj_api_url (Settings UI / debugging)
+   *     2. Native Bridge      -> window.AndroidBridge.getBackendHost() (Android container)
+   *     3. Runtime config     -> window.SAMAAJ_API_BASE
+   *     4. Dev fallback       -> DEV_CANDIDATES[0]
+   *   Native Android WebViewAssetLoader (https://appassets.androidplatform.net):
+   *     1. Native Bridge      -> window.AndroidBridge.getBackendHost() (HTTPS required)
+   *     2. Runtime config     -> window.SAMAAJ_API_BASE (localStorage overrides are ignored)
+   *     3. Production guard   -> fail clearly (never fall back to /api/v1 or localhost/LAN)
+   *   Deployed web origins (Cloudflare Pages prod/preview, custom domains):
+   *     1. Runtime config     -> window.SAMAAJ_API_BASE (localStorage and AndroidBridge ignored)
+   *     2. Production guard   -> fail clearly (never fall back to /api/v1 or localhost/LAN)
    */
-  function resolveBaseUrl() {
-    const override = localStorage.getItem(BASE_URL_KEY);
-    if (override) return trimSlash(override);
+  function resolveBaseConfig() {
+    const isDeployed = isNonLocalHttpOrigin();
+    const allowBridge = !isDeployed || isAndroidAssetOrigin();
 
-    if (global.AndroidBridge && typeof global.AndroidBridge.getBackendHost === 'function') {
-      const bridgeHost = global.AndroidBridge.getBackendHost();
-      if (bridgeHost) return trimSlash(bridgeHost);
+    if (!isDeployed) {
+      const override = localStorage.getItem(BASE_URL_KEY);
+      if (override !== null && override !== undefined && String(override).trim() !== '') {
+        return validateBaseUrl(override, 'localStorage.' + BASE_URL_KEY);
+      }
     }
 
-    if (global.SAMAAJ_API_BASE) return trimSlash(global.SAMAAJ_API_BASE);
-
-    if (global.location && /^https?:$/.test(global.location.protocol) && global.location.hostname && !isLocalhost(global.location.hostname)) {
-      return '/api/v1';
+    if (allowBridge) {
+      const bridge = readBridgeHost();
+      if (bridge.error) {
+        return { url: '', error: bridge.error };
+      }
+      if (bridge.host) {
+        return validateBaseUrl(bridge.host, 'AndroidBridge.getBackendHost()');
+      }
     }
 
-    return DEV_CANDIDATES[0];
+    if (global.SAMAAJ_API_BASE !== undefined && global.SAMAAJ_API_BASE !== null) {
+      return validateBaseUrl(global.SAMAAJ_API_BASE, 'window.SAMAAJ_API_BASE');
+    }
+
+    if (isDeployed) {
+      return {
+        url: '',
+        error: 'Production API base URL is not configured. Ensure config.js loads before api.js and sets window.SAMAAJ_API_BASE.'
+      };
+    }
+
+    return { url: DEV_CANDIDATES[0], error: null };
   }
 
   function trimSlash(value) {
     return String(value).replace(/\/+$/, '');
   }
 
-  let cachedBase = resolveBaseUrl();
+  let baseConfig = resolveBaseConfig();
+  let cachedBase = baseConfig.url;
+  let cachedError = baseConfig.error;
   let baseLocked = false;
+
+  if (cachedError && typeof console !== 'undefined' && typeof console.error === 'function') {
+    console.error('[Samaaj API]', cachedError);
+  }
+
+  function refreshBaseConfig() {
+    baseConfig = resolveBaseConfig();
+    cachedBase = baseConfig.url;
+    cachedError = baseConfig.error;
+    return baseConfig;
+  }
 
   function currentBase() {
     return cachedBase;
+  }
+
+  function currentConfigError() {
+    return cachedError;
   }
 
   function buildUrl(path, query) {
@@ -114,6 +249,13 @@
 
     headers['X-Trace-Id'] = traceId;
     headers['X-Request-Id'] = traceId;
+
+    if (!baseLocked) {
+      refreshBaseConfig();
+    }
+    if (cachedError || !cachedBase) {
+      throw new ApiError(cachedError || 'API base URL is not configured.', 0, traceId, null);
+    }
 
     const bearer = token();
     if (bearer) headers['Authorization'] = 'Bearer ' + bearer;
@@ -168,8 +310,8 @@
       throw new ApiError(extractMessage(body, response.status), response.status, responseTrace, body);
     }
 
-    if (baseLocked === false && currentBase() !== resolveBaseUrl()) {
-      cachedBase = resolveBaseUrl();
+    if (baseLocked === false) {
+      refreshBaseConfig();
     }
     return body;
   }
@@ -212,20 +354,39 @@
    * Dev convenience: probe the known local/LAN ports once and remember the one that answers.
    */
   async function discoverBase() {
+    // Never probe localhost/LAN endpoints or honor localStorage overrides on deployed origins.
+    if (isNonLocalHttpOrigin()) {
+      refreshBaseConfig();
+      return currentBase();
+    }
+
     const override = localStorage.getItem(BASE_URL_KEY);
-    if (override) {
-      const ok = await testConnection(override);
+    if (override !== null && override !== undefined && String(override).trim() !== '') {
+      const validated = validateBaseUrl(override, 'localStorage.' + BASE_URL_KEY);
+      if (validated.error) {
+        cachedBase = '';
+        cachedError = validated.error;
+        return '';
+      }
+      const ok = await testConnection(validated.url);
       if (ok) {
-        cachedBase = trimSlash(override);
+        cachedBase = validated.url;
+        cachedError = null;
         baseLocked = true;
         return cachedBase;
       }
     }
 
     const candidates = [];
-    if (global.AndroidBridge && typeof global.AndroidBridge.getBackendHost === 'function') {
-      const bh = global.AndroidBridge.getBackendHost();
-      if (bh) candidates.push(trimSlash(bh));
+    const bridge = readBridgeHost();
+    if (bridge.error) {
+      cachedBase = '';
+      cachedError = bridge.error;
+      return '';
+    }
+    if (bridge.host) {
+      const validatedBridge = validateBaseUrl(bridge.host, 'AndroidBridge.getBackendHost()');
+      if (!validatedBridge.error) candidates.push(validatedBridge.url);
     }
     DEV_CANDIDATES.forEach(function (c) {
       if (!candidates.includes(c)) candidates.push(c);
@@ -236,6 +397,7 @@
       const ok = await testConnection(candidate);
       if (ok) {
         cachedBase = candidate;
+        cachedError = null;
         baseLocked = true;
         return candidate;
       }
@@ -244,7 +406,16 @@
   }
 
   async function testConnection(url) {
-    const target = trimSlash(url || currentBase());
+    let target;
+    if (url !== undefined && url !== null) {
+      const validated = validateBaseUrl(url, 'API base URL');
+      if (validated.error) return false;
+      target = validated.url;
+    } else {
+      if (!baseLocked) refreshBaseConfig();
+      if (cachedError || !cachedBase) return false;
+      target = cachedBase;
+    }
     try {
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
       const timer = controller ? setTimeout(function () { controller.abort(); }, 1800) : null;
@@ -279,8 +450,18 @@
       return request(path, Object.assign({}, options, { method: 'DELETE' }));
     },
     baseUrl: currentBase,
+    configError: currentConfigError,
     setBaseUrl: function (value) {
-      cachedBase = trimSlash(value);
+      if (isNonLocalHttpOrigin()) {
+        throw new Error('API base URL overrides are disabled on deployed hosts; configure window.SAMAAJ_API_BASE in config.js.');
+      }
+      const validated = validateBaseUrl(value, 'API base URL');
+      if (validated.error) {
+        throw new Error(validated.error);
+      }
+      cachedBase = validated.url;
+      cachedError = null;
+      baseLocked = true;
       localStorage.setItem(BASE_URL_KEY, cachedBase);
     },
     discoverBase: discoverBase,

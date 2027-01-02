@@ -1881,7 +1881,7 @@
       </div>
       <div class="modal-body">
         <p style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 14px; line-height: 1.5;">
-          Configure the Spring Boot REST API address. Tap a preset or type your custom URL.
+          Configure the Spring Boot REST API address including its path prefix (for example, <code>/api/v1</code>). Overrides apply only on local development hosts; deployed origins use <code>config.js</code>.
         </p>
         <div class="form-group">
           <label for="apiBaseInput" class="form-label">API Base URL</label>
@@ -1891,7 +1891,7 @@
           <button type="button" class="btn-cancel" style="padding: 5px 10px; font-size: 0.76rem;" onclick="setApiPreset('http://10.26.241.63:8081/api/v1')">LAN Wi-Fi</button>
           <button type="button" class="btn-cancel" style="padding: 5px 10px; font-size: 0.76rem;" onclick="setApiPreset('http://localhost:8081/api/v1')">Localhost:8081</button>
           <button type="button" class="btn-cancel" style="padding: 5px 10px; font-size: 0.76rem;" onclick="setApiPreset('http://10.0.2.2:8081/api/v1')">Emulator</button>
-          <button type="button" class="btn-cancel" style="padding: 5px 10px; font-size: 0.76rem;" onclick="setApiPreset('https://api.samaaj.in/api/v1')">Production</button>
+          <button type="button" class="btn-cancel" style="padding: 5px 10px; font-size: 0.76rem;" onclick="setApiPreset(window.SAMAAJ_API_BASE || '')">Production</button>
         </div>
       </div>
       <div class="modal-footer">
@@ -1936,6 +1936,7 @@
     <span id="floatingToastMsg">Action completed</span>
   </div>
 
+  <script src="config.js"></script>
   <script src="api.js"></script>
   <script src="session.js"></script>
   <script src="data.js"></script>
